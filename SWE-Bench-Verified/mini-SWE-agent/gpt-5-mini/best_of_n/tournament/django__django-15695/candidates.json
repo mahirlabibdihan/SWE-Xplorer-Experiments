@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/migrations/operations/models.py b/django/db/migrations/operations/models.py\nindex d17232e4ec..f261eeef53 100755\n--- a/django/db/migrations/operations/models.py\n+++ b/django/db/migrations/operations/models.py\n@@ -967,7 +967,19 @@ class RenameIndex(IndexOperation):\n \n     def database_backwards(self, app_label, schema_editor, from_state, to_state):\n         if self.old_fields:\n-            # Backward operation with unnamed index is a no-op.\n+            model = to_state.apps.get_model(app_label, self.model_name)\n+            if not self.allow_migrate_model(schema_editor.connection.alias, model):\n+                return\n+            # Compute the columns for the fields and the original auto-generated\n+            # index name (index_together uses suffix \"_idx\") and rename back.\n+            from_model = from_state.apps.get_model(app_label, self.model_name)\n+            columns = [from_model._meta.get_field(field).column for field in self.old_fields]\n+            old_auto_name = schema_editor._create_index_name(model._meta.db_table, columns, \"_idx\")\n+            # The current index in the database has the name self.new_name; create\n+            # Index objects representing the current and target names and rename.\n+            old_index = models.Index(fields=self.old_fields, name=self.new_name)\n+            new_index = models.Index(fields=self.old_fields, name=old_auto_name)\n+            schema_editor.rename_index(model, old_index, new_index)\n             return\n \n         self.new_name_lower, self.old_name_lower = (\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 27,
+    "agent_cost": 0.05670315000000001,
+    "agent_calls": 27,
+    "agent_input_tokens": 411947,
+    "agent_output_tokens": 20159,
+    "agent_time": 391.68218183517456,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 27
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/migrations/operations/models.py b/django/db/migrations/operations/models.py\nindex d17232e4ec..dacdfcb38e 100755\n--- a/django/db/migrations/operations/models.py\n+++ b/django/db/migrations/operations/models.py\n@@ -967,7 +967,34 @@ class RenameIndex(IndexOperation):\n \n     def database_backwards(self, app_label, schema_editor, from_state, to_state):\n         if self.old_fields:\n-            # Backward operation with unnamed index is a no-op.\n+            # Backward operation with unnamed index: rename the index back to the\n+            # auto-generated name based on the model state before the forward\n+            # migration (to_state).\n+            model = from_state.apps.get_model(app_label, self.model_name)\n+            # Determine the auto-generated index name from the previous state.\n+            prev_model = to_state.apps.get_model(app_label, self.model_name)\n+            columns = [\n+                prev_model._meta.get_field(field).column for field in self.old_fields\n+            ]\n+            matching_index_name = schema_editor._constraint_names(\n+                prev_model, column_names=columns, index=True\n+            )\n+            if len(matching_index_name) != 1:\n+                raise ValueError(\n+                    \"Found wrong number (%s) of indexes for %s(%s).\"\n+                    % (\n+                        len(matching_index_name),\n+                        prev_model._meta.db_table,\n+                        \", \".join(columns),\n+                    )\n+                )\n+            old_index = models.Index(\n+                fields=self.old_fields,\n+                name=matching_index_name[0],\n+            )\n+            from_model_state = from_state.models[app_label, self.model_name_lower]\n+            new_index = from_model_state.get_index_by_name(self.new_name)\n+            schema_editor.rename_index(model, new_index, old_index)\n             return\n \n         self.new_name_lower, self.old_name_lower = (\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 16,
+    "agent_cost": 0.036752549999999995,
+    "agent_calls": 16,
+    "agent_input_tokens": 131783,
+    "agent_output_tokens": 14849,
+    "agent_time": 186.98566055297852,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 16
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/migrations/operations/models.py b/django/db/migrations/operations/models.py\nindex d17232e4ec..5d29c15032 100755\n--- a/django/db/migrations/operations/models.py\n+++ b/django/db/migrations/operations/models.py\n@@ -967,7 +967,29 @@ class RenameIndex(IndexOperation):\n \n     def database_backwards(self, app_label, schema_editor, from_state, to_state):\n         if self.old_fields:\n-            # Backward operation with unnamed index is a no-op.\n+            # For unnamed indexes, only restore the auto-generated name on rollback\n+            # if the index corresponds to a unique_together. For non-unique indexes\n+            # (index_together), the backward operation is a no-op.\n+            to_model = to_state.apps.get_model(app_label, self.model_name)\n+            if not self.allow_migrate_model(schema_editor.connection.alias, to_model):\n+                return\n+            columns = [to_model._meta.get_field(field).column for field in self.old_fields]\n+            unique_together = getattr(to_model._meta, \"unique_together\", ())\n+            try:\n+                unique_sets = {tuple(x) for x in unique_together}\n+            except TypeError:\n+                unique_sets = set()\n+            is_unique = tuple(self.old_fields) in unique_sets\n+            if not is_unique:\n+                # Non-unique unnamed indexes are left as-is on rollback.\n+                return\n+            # Restore the auto-generated unique constraint name and rename back.\n+            suffix = \"_uniq\"\n+            old_auto_name = schema_editor._create_index_name(to_model._meta.db_table, columns, suffix)\n+            old_index = models.Index(fields=self.old_fields, name=old_auto_name)\n+            new_index = models.Index(fields=self.old_fields, name=self.new_name)\n+            model = to_state.apps.get_model(app_label, self.model_name)\n+            schema_editor.rename_index(model, new_index, old_index)\n             return\n \n         self.new_name_lower, self.old_name_lower = (\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 26,
+    "agent_cost": 0.05309275000000001,
+    "agent_calls": 26,
+    "agent_input_tokens": 328171,
+    "agent_output_tokens": 19653,
+    "agent_time": 379.62710428237915,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 26
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/db/migrations/operations/models.py b/django/db/migrations/operations/models.py\nindex d17232e4ec..c9ec3d4173 100755\n--- a/django/db/migrations/operations/models.py\n+++ b/django/db/migrations/operations/models.py\n@@ -967,7 +967,25 @@ class RenameIndex(IndexOperation):\n \n     def database_backwards(self, app_label, schema_editor, from_state, to_state):\n         if self.old_fields:\n-            # Backward operation with unnamed index is a no-op.\n+            # Backward operation for an unnamed (auto-named) index: restore the\n+            # original auto-generated name so the operation can be re-applied.\n+            model = from_state.apps.get_model(app_label, self.model_name)\n+            if not self.allow_migrate_model(schema_editor.connection.alias, model):\n+                return\n+            # Compute the column names for the index.\n+            columns = [\n+                model._meta.get_field(field).column for field in self.old_fields\n+            ]\n+            # Construct the original auto-generated name using the schema editor.\n+            try:\n+                original_name = schema_editor._create_index_name(model._meta.db_table, columns, suffix=\"_idx\")\n+            except Exception:\n+                # Fallback: if _create_index_name isn't available, skip.\n+                return\n+            # Rename the index from the explicit new name back to the auto-generated name.\n+            current_index = models.Index(fields=self.old_fields, name=self.new_name)\n+            original_index = models.Index(fields=self.old_fields, name=original_name)\n+            schema_editor.rename_index(model, current_index, original_index)\n             return\n \n         self.new_name_lower, self.old_name_lower = (\n@@ -978,11 +996,6 @@ class RenameIndex(IndexOperation):\n \n         self.database_forwards(app_label, schema_editor, from_state, to_state)\n \n-        self.new_name_lower, self.old_name_lower = (\n-            self.old_name_lower,\n-            self.new_name_lower,\n-        )\n-        self.new_name, self.old_name = self.old_name, self.new_name\n \n     def describe(self):\n         if self.old_name:\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 18,
+    "agent_cost": 0.030271949999999995,
+    "agent_calls": 18,
+    "agent_input_tokens": 219979,
+    "agent_output_tokens": 10117,
+    "agent_time": 223.56180691719055,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 18
+  }
+]

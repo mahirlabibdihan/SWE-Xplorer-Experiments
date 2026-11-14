@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py\nindex 59a5d6abbb..0ebe0ea045 100644\n--- a/django/db/models/sql/compiler.py\n+++ b/django/db/models/sql/compiler.py\n@@ -1850,11 +1850,32 @@ class SQLUpdateCompiler(SQLCompiler):\n             # Either we're using the idents in multiple update queries (so\n             # don't want them to change), or the db backend doesn't support\n             # selecting from the updating table (e.g. MySQL).\n-            idents = []\n+            # Collect the primary key columns for the main model and any related\n+            # ancestor models so we can run per-model updates with the correct ids.\n+            fields = [query.get_meta().pk.name]\n+            related_models = list(self.query.related_updates.keys()) if self.query.related_updates else []\n+            for rel_model in related_models:\n+                fields.append(rel_model._meta.pk.name)\n+            query.add_fields(fields)\n+\n+            # Collect idents per column.\n+            col_idents = [[] for _ in fields]\n             for rows in query.get_compiler(self.using).execute_sql(MULTI):\n-                idents.extend(r[0] for r in rows)\n-            self.query.add_filter(\"pk__in\", idents)\n-            self.query.related_ids = idents\n+                for r in rows:\n+                    for idx, val in enumerate(r):\n+                        col_idents[idx].append(val)\n+\n+            # First column is for the main model; use it as the primary filter.\n+            self.query.add_filter(\"pk__in\", col_idents[0])\n+            # If we collected related model ids, store them as a mapping:\n+            if related_models:\n+                related_ids_map = {}\n+                for i, rel_model in enumerate(related_models):\n+                    related_ids_map[rel_model] = col_idents[i + 1]\n+                self.query.related_ids = related_ids_map\n+            else:\n+                # Keep backward compatibility: related_ids is a simple list.\n+                self.query.related_ids = col_idents[0]\n         else:\n             # The fast path. Filters and updates in one query.\n             self.query.add_filter(\"pk__in\", query)\ndiff --git a/django/db/models/sql/subqueries.py b/django/db/models/sql/subqueries.py\nindex 04063f73bc..9d890067e2 100644\n--- a/django/db/models/sql/subqueries.py\n+++ b/django/db/models/sql/subqueries.py\n@@ -134,11 +134,17 @@ class UpdateQuery(Query):\n             query = UpdateQuery(model)\n             query.values = values\n             if self.related_ids is not None:\n-                query.add_filter(\"pk__in\", self.related_ids)\n+                # self.related_ids may be a mapping of model -> ids (when multiple\n+                # related models are present) or a simple list (backwards\n+                # compatibility). Use the per-model ids when available.\n+                if isinstance(self.related_ids, dict):\n+                    ids = self.related_ids.get(model)\n+                    if ids:\n+                        query.add_filter(\"pk__in\", ids)\n+                else:\n+                    query.add_filter(\"pk__in\", self.related_ids)\n             result.append(query)\n         return result\n-\n-\n class InsertQuery(Query):\n     compiler = \"SQLInsertCompiler\"\n \ndiff --git a/test_settings.py b/test_settings.py\nnew file mode 100644\nindex 0000000000..5392b43b12\n--- /dev/null\n+++ b/test_settings.py\n@@ -0,0 +1,13 @@\n+SECRET_KEY = \"test\"\n+INSTALLED_APPS = [\n+    \"tests.model_inheritance\",\n+    \"django.contrib.contenttypes\",\n+    \"django.contrib.auth\",\n+]\n+DATABASES = {\n+    \"default\": {\n+        \"ENGINE\": \"django.db.backends.sqlite3\",\n+        \"NAME\": \":memory:\",\n+    }\n+}\n+USE_TZ = False\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 28,
+    "agent_cost": 0.0443772,
+    "agent_calls": 28,
+    "agent_input_tokens": 444296,
+    "agent_output_tokens": 10370,
+    "agent_time": 143.90568232536316,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 28
+  },
+  {
+    "run": "bon_r2",
+    "patch": "",
+    "status": "empty",
+    "resolved": false,
+    "steps": 30,
+    "agent_cost": 0.0730167,
+    "agent_calls": 30,
+    "agent_input_tokens": 503118,
+    "agent_output_tokens": 25833,
+    "agent_time": 374.91952681541443,
+    "exit_status": "LimitsExceeded",
+    "dup_of": null,
+    "n_traj_steps": 30
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py\nindex 59a5d6abbb..74465eb8e4 100644\n--- a/django/db/models/sql/compiler.py\n+++ b/django/db/models/sql/compiler.py\n@@ -1850,15 +1850,47 @@ class SQLUpdateCompiler(SQLCompiler):\n             # Either we're using the idents in multiple update queries (so\n             # don't want them to change), or the db backend doesn't support\n             # selecting from the updating table (e.g. MySQL).\n-            idents = []\n-            for rows in query.get_compiler(self.using).execute_sql(MULTI):\n-                idents.extend(r[0] for r in rows)\n-            self.query.add_filter(\"pk__in\", idents)\n-            self.query.related_ids = idents\n-        else:\n-            # The fast path. Filters and updates in one query.\n-            self.query.add_filter(\"pk__in\", query)\n-        self.query.reset_refcounts(refcounts_before)\n+            if self.query.related_updates:\n+                # We need the main model PK plus the link fields to each\n+                # related ancestor model so we can run separate UPDATEs\n+                # against each ancestor table using the correct identifiers.\n+                related_models = list(self.query.related_updates.keys())\n+                # Always include the primary key of the main model first.\n+                fields = [query.get_meta().pk.name]\n+                meta = query.get_meta()\n+                link_field_names = []\n+                for model in related_models:\n+                    link = meta.get_ancestor_link(model)\n+                    if link is None:\n+                        # Fallback to the model's pk if no explicit link is found.\n+                        link_field_names.append(meta.pk.name)\n+                    else:\n+                        # Use the attname (column name) for the link field on\n+                        # the main model.\n+                        link_field_names.append(link.attname)\n+                fields.extend(link_field_names)\n+                query.add_fields(fields)\n+                # Collect ids: first column is main model pk, following columns\n+                # are ancestor ids in the same order as related_models.\n+                child_idents = []\n+                mapping = {m: [] for m in related_models}\n+                for rows in query.get_compiler(self.using).execute_sql(MULTI):\n+                    for r in rows:\n+                        child_idents.append(r[0])\n+                        for idx, m in enumerate(related_models):\n+                            mapping[m].append(r[idx + 1])\n+                # Filter out None values for ancestor ids.\n+                for m, ids in mapping.items():\n+                    mapping[m] = [i for i in ids if i is not None]\n+                self.query.add_filter(\"pk__in\", child_idents)\n+                self.query.related_ids = mapping\n+            else:\n+                idents = []\n+                for rows in query.get_compiler(self.using).execute_sql(MULTI):\n+                    idents.extend(r[0] for r in rows)\n+                self.query.add_filter(\"pk__in\", idents)\n+                self.query.related_ids = idents\n+self.query.reset_refcounts(refcounts_before)\n \n \n class SQLAggregateCompiler(SQLCompiler):\ndiff --git a/django/db/models/sql/subqueries.py b/django/db/models/sql/subqueries.py\nindex 04063f73bc..e4a35777dd 100644\n--- a/django/db/models/sql/subqueries.py\n+++ b/django/db/models/sql/subqueries.py\n@@ -121,23 +121,29 @@ class UpdateQuery(Query):\n         \"\"\"\n         self.related_updates.setdefault(model, []).append((field, None, value))\n \n-    def get_related_updates(self):\n-        \"\"\"\n-        Return a list of query objects: one for each update required to an\n-        ancestor model. Each query will have the same filtering conditions as\n-        the current query but will only update a single table.\n-        \"\"\"\n-        if not self.related_updates:\n-            return []\n-        result = []\n-        for model, values in self.related_updates.items():\n-            query = UpdateQuery(model)\n-            query.values = values\n-            if self.related_ids is not None:\n-                query.add_filter(\"pk__in\", self.related_ids)\n-            result.append(query)\n-        return result\n-\n+def get_related_updates(self):\n+    \"\"\"\n+    Return a list of query objects: one for each update required to an\n+    ancestor model. Each query will have the same filtering conditions as\n+    the current query but will only update a single table.\n+    \"\"\"\n+    if not self.related_updates:\n+        return []\n+    result = []\n+    for model, values in self.related_updates.items():\n+        query = UpdateQuery(model)\n+        query.values = values\n+        if self.related_ids is not None:\n+            # related_ids may be either a dict mapping ancestor model -> ids\n+            # (for multi-ancestor updates) or a simple list (backwards compat).\n+            if isinstance(self.related_ids, dict):\n+                ids = self.related_ids.get(model)\n+            else:\n+                ids = self.related_ids\n+            if ids:\n+                query.add_filter(\"pk__in\", ids)\n+        result.append(query)\n+    return result\n \n class InsertQuery(Query):\n     compiler = \"SQLInsertCompiler\"\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 16,
+    "agent_cost": 0.03182465,
+    "agent_calls": 16,
+    "agent_input_tokens": 167473,
+    "agent_output_tokens": 11279,
+    "agent_time": 147.04450058937073,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 16
+  },
+  {
+    "run": "bon_r4",
+    "patch": "",
+    "status": "empty",
+    "resolved": false,
+    "steps": 30,
+    "agent_cost": 0.0771394,
+    "agent_calls": 30,
+    "agent_input_tokens": 517500,
+    "agent_output_tokens": 28199,
+    "agent_time": 326.62203431129456,
+    "exit_status": "LimitsExceeded",
+    "dup_of": null,
+    "n_traj_steps": 30
+  }
+]

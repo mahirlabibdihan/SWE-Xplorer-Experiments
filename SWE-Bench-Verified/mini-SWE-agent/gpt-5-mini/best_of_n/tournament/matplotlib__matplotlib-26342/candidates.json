@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/lib/matplotlib/contour.py b/lib/matplotlib/contour.py\nindex 3f84250b64..455722adc8 100644\n--- a/lib/matplotlib/contour.py\n+++ b/lib/matplotlib/contour.py\n@@ -1113,6 +1113,34 @@ class ContourSet(ContourLabeler, mcoll.Collection):\n                              if len(vertices) else empty_path)\n         return paths\n \n+    def set_paths(self, paths):\n+        \"\"\"\n+        Set the internal list of Path objects for the contour, and update any\n+        old-style split collections that may have been created via the\n+        ``collections`` property.\n+        \"\"\"\n+        self._paths = paths\n+        self.stale = True\n+        # If the user previously accessed the deprecated ``collections`` property,\n+        # ContourSet created one PathCollection per path and added them to the\n+        # axes. Remove those from the axes so they will be recreated with the\n+        # new paths on next access.\n+        if hasattr(self, \"_old_style_split_collections\"):\n+            for col in list(self._old_style_split_collections):\n+                try:\n+                    if hasattr(col, \"_remove_method\") and callable(col._remove_method):\n+                        # _remove_method is typically a bound method that removes the\n+                        # collection from its parent's child list.\n+                        col._remove_method(col)\n+                    else:\n+                        # Fallback: remove from the axes' children list if present.\n+                        if hasattr(self, \"axes\") and col in getattr(self.axes, \"_children\", []):\n+                            self.axes._children.remove(col)\n+                except Exception:\n+                    # Be conservative: ignore errors during cleanup.\n+                    pass\n+            del self._old_style_split_collections\n+\n     def _get_lowers_and_uppers(self):\n         \"\"\"\n         Return ``(lowers, uppers)`` for filled contours.\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 19,
+    "agent_cost": 0.025030250000000004,
+    "agent_calls": 19,
+    "agent_input_tokens": 219945,
+    "agent_output_tokens": 7414,
+    "agent_time": 129.48976612091064,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 19
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/lib/matplotlib/contour.py b/lib/matplotlib/contour.py\nindex 3f84250b64..1f99975c79 100644\n--- a/lib/matplotlib/contour.py\n+++ b/lib/matplotlib/contour.py\n@@ -977,6 +977,36 @@ class ContourSet(ContourLabeler, mcoll.Collection):\n                 self.axes.add_collection(col)\n         return self._old_style_split_collections\n \n+    def set_paths(self, paths):\n+        \"\"\"\n+        Set the list of Path objects used by this ContourSet.\n+\n+        Parameters\n+        ----------\n+        paths : list[~matplotlib.path.Path]\n+        \"\"\"\n+        self._paths = paths\n+        self.stale = True\n+        # If the old-style per-level PathCollections have been created,\n+        # keep them in sync if possible, otherwise remove them so they\n+        # will be rebuilt on next access.\n+        if hasattr(self, \"_old_style_split_collections\"):\n+            old = self._old_style_split_collections\n+            if len(old) == len(paths):\n+                for pc, path in zip(old, paths):\n+                    # PathCollection.set_paths expects a list of Path objects.\n+                    if len(path.vertices):\n+                        pc.set_paths([path])\n+                    else:\n+                        pc.set_paths([])\n+            else:\n+                for pc in old:\n+                    try:\n+                        pc.remove()\n+                    except Exception:\n+                        pass\n+                delattr(self, \"_old_style_split_collections\")\n+\n     def get_transform(self):\n         \"\"\"Return the `.Transform` instance used by this ContourSet.\"\"\"\n         if self._transform is None:\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 19,
+    "agent_cost": 0.020031300000000002,
+    "agent_calls": 19,
+    "agent_input_tokens": 192594,
+    "agent_output_tokens": 5439,
+    "agent_time": 128.12089371681213,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 19
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/lib/matplotlib/contour.py b/lib/matplotlib/contour.py\nindex 3f84250b64..348cb26c3b 100644\n--- a/lib/matplotlib/contour.py\n+++ b/lib/matplotlib/contour.py\n@@ -986,6 +986,60 @@ class ContourSet(ContourLabeler, mcoll.Collection):\n             self._transform = self._transform._as_mpl_transform(self.axes)\n         return self._transform\n \n+\n+    def set_paths(self, paths):\n+        \"\"\"\n+        Set the list of Path instances used by this ContourSet.\n+\n+        Parameters\n+        ----------\n+        paths : iterable of Path\n+            The new sequence of matplotlib.path.Path objects to use.\n+        \"\"\"\n+        # Normalize to a list to allow multiple iterations.\n+        self._paths = list(paths)\n+\n+        # Update data limits based on the new paths.\n+        flat = [p.vertices for p in self._paths if len(p.vertices)]\n+        if flat:\n+            points = np.concatenate(flat, axis=0)\n+            self._mins = points.min(axis=0)\n+            self._maxs = points.max(axis=0)\n+        else:\n+            # Fallback to a degenerate bbox if there are no vertices.\n+            self._mins = np.array([0.0, 0.0])\n+            self._maxs = np.array([0.0, 0.0])\n+\n+        # If old-style split collections were created previously, remove them so\n+        # they can be recreated on next access with the updated paths.\n+        if hasattr(self, \"_old_style_split_collections\"):\n+            for col in self._old_style_split_collections:\n+                try:\n+                    col.remove()\n+                except Exception:\n+                    pass\n+            try:\n+                del self._old_style_split_collections\n+            except Exception:\n+                pass\n+\n+        # Update sticky edges to reflect new extents.\n+        self.sticky_edges.x[:] = [self._mins[0], self._maxs[0]]\n+        self.sticky_edges.y[:] = [self._mins[1], self._maxs[1]]\n+\n+        # Inform the axes of the new data limits, if possible.\n+        if getattr(self, \"axes\", None) is not None:\n+            try:\n+                self.axes.update_datalim([self._mins, self._maxs])\n+                self.axes.autoscale_view(tight=True)\n+            except Exception:\n+                pass\n+\n+        # Trigger any necessary updates (e.g., color recalculation).\n+        try:\n+            self.changed()\n+        except Exception:\n+            pass\n     def __getstate__(self):\n         state = self.__dict__.copy()\n         # the C object _contour_generator cannot currently be pickled. This\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 27,
+    "agent_cost": 0.06992069999999999,
+    "agent_calls": 27,
+    "agent_input_tokens": 528230,
+    "agent_output_tokens": 24530,
+    "agent_time": 282.4952232837677,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 27
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/lib/matplotlib/contour.py b/lib/matplotlib/contour.py\nindex 3f84250b64..308cc383b5 100644\n--- a/lib/matplotlib/contour.py\n+++ b/lib/matplotlib/contour.py\n@@ -1113,6 +1113,21 @@ class ContourSet(ContourLabeler, mcoll.Collection):\n                              if len(vertices) else empty_path)\n         return paths\n \n+    def set_paths(self, paths):\n+        \"\"\"\n+        Set the internal list of Path objects for this ContourSet.\n+\n+        Parameters\n+        ----------\n+        paths : sequence of Path\n+            The paths to use for the contour levels. This replaces the\n+            internally-stored ``self._paths`` and marks the artist as stale\n+            so it will be redrawn.\n+        \"\"\"\n+        self._paths = list(paths)\n+        # Changing the paths affects data limits and labeling, so mark stale.\n+        self.stale = True\n+\n     def _get_lowers_and_uppers(self):\n         \"\"\"\n         Return ``(lowers, uppers)`` for filled contours.\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 17,
+    "agent_cost": 0.02065895,
+    "agent_calls": 17,
+    "agent_input_tokens": 248263,
+    "agent_output_tokens": 5172,
+    "agent_time": 94.22685885429382,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 17
+  }
+]

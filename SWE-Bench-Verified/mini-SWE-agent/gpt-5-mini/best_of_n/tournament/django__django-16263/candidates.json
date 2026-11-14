@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/models/sql/query.py b/django/db/models/sql/query.py\nindex 9735ce10c8..aa7af14850 100644\n--- a/django/db/models/sql/query.py\n+++ b/django/db/models/sql/query.py\n@@ -550,6 +550,13 @@ class Query(BaseExpression):\n         Perform a COUNT() query using the current filter constraints.\n         \"\"\"\n         obj = self.clone()\n+        # Strip annotations that are not referenced by filters, ordering or\n+        # grouping. Unreferenced annotations do not affect the result of\n+        # COUNT() and only add extra work to the query.\n+        if obj.annotations and not obj.has_filters() and not obj.order_by and not obj.extra_order_by and not obj.group_by:\n+            obj.annotations = {}\n+            obj.annotation_select_mask = None\n+            obj._annotation_select_cache = None\n         obj.add_annotation(Count(\"*\"), alias=\"__count\", is_summary=True)\n         return obj.get_aggregation(using, [\"__count\"])[\"__count\"]\n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 23,
+    "agent_cost": 0.0340458,
+    "agent_calls": 23,
+    "agent_input_tokens": 333316,
+    "agent_output_tokens": 9616,
+    "agent_time": 151.03751230239868,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 23
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/models/sql/query.py b/django/db/models/sql/query.py\nindex 9735ce10c8..3db7582ea3 100644\n--- a/django/db/models/sql/query.py\n+++ b/django/db/models/sql/query.py\n@@ -548,9 +548,84 @@ class Query(BaseExpression):\n     def get_count(self, using):\n         \"\"\"\n         Perform a COUNT() query using the current filter constraints.\n+        Strip out annotations that are not referenced by filters, ordering,\n+        group_by, or other annotations to avoid unnecessary work in count().\n         \"\"\"\n         obj = self.clone()\n+        # If there are no annotations at all, just perform a simple count.\n+        if not obj.annotations:\n+            obj.add_annotation(Count(\"*\"), alias=\"__count\", is_summary=True)\n+            return obj.get_aggregation(using, [\"__count\"])[\"__count\"]\n+\n+        all_annos = set(obj.annotations.keys())\n+        referenced = set()\n+\n+        # Collect annotation references from WHERE clause.\n+        try:\n+            where_children = list(obj.where.children)\n+        except Exception:\n+            where_children = []\n+        for col in obj._gen_cols(where_children, include_external=True):\n+            if getattr(col, \"alias\", None) in all_annos:\n+                referenced.add(col.alias)\n+\n+        # Collect annotation references from ORDER BY.\n+        for ob in obj.order_by:\n+            if isinstance(ob, str):\n+                name = ob.lstrip(\"+-\")\n+                if name in all_annos:\n+                    referenced.add(name)\n+            else:\n+                for name in obj._gen_col_aliases([ob]):\n+                    if name in all_annos:\n+                        referenced.add(name)\n+\n+        # Collect annotation references from GROUP BY.\n+        if isinstance(obj.group_by, tuple):\n+            for g in obj.group_by:\n+                for name in obj._gen_col_aliases([g]):\n+                    if name in all_annos:\n+                        referenced.add(name)\n+\n+        # Helper to find Ref(...) usages in an expression's source expressions.\n+        def expr_refs(expr):\n+            refs = set()\n+            if expr is None:\n+                return refs\n+            from django.db.models.expressions import Ref as _Ref\n+            if isinstance(expr, _Ref):\n+                if expr.refs in all_annos:\n+                    refs.add(expr.refs)\n+            if hasattr(expr, \"get_source_expressions\"):\n+                for sub in expr.get_source_expressions():\n+                    refs |= expr_refs(sub)\n+            return refs\n+\n+        # Expand dependencies transitively.\n+        changed = True\n+        while changed:\n+            changed = False\n+            for alias, expr in obj.annotations.items():\n+                deps = expr_refs(expr)\n+                # If this annotation is directly referenced (e.g., in WHERE/ORDER/GROUP)\n+                # or it depends on an already referenced annotation, include it.\n+                if alias in referenced or (deps & referenced):\n+                    if alias not in referenced:\n+                        referenced.add(alias)\n+                        changed = True\n+                    for d in deps:\n+                        if d not in referenced:\n+                            referenced.add(d)\n+                            changed = True\n+\n+        # Ensure we always include the count annotation.\n         obj.add_annotation(Count(\"*\"), alias=\"__count\", is_summary=True)\n+        referenced.add(\"__count\")\n+\n+        # Only keep annotation names that exist on the cloned query.\n+        mask = set(referenced) & set(obj.annotations.keys())\n+        if mask:\n+            obj.set_annotation_mask(mask)\n         return obj.get_aggregation(using, [\"__count\"])[\"__count\"]\n \n     def has_filters(self):\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 29,
+    "agent_cost": 0.04975959999999999,
+    "agent_calls": 29,
+    "agent_input_tokens": 559376,
+    "agent_output_tokens": 14712,
+    "agent_time": 202.9342565536499,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 29
+  },
+  {
+    "run": "bon_r3",
+    "patch": "",
+    "status": "empty",
+    "resolved": false,
+    "steps": 30,
+    "agent_cost": 0.0512428,
+    "agent_calls": 30,
+    "agent_input_tokens": 458192,
+    "agent_output_tokens": 14269,
+    "agent_time": 268.4928650856018,
+    "exit_status": "LimitsExceeded",
+    "dup_of": null,
+    "n_traj_steps": 30
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/db/models/sql/query.py b/django/db/models/sql/query.py\nindex 9735ce10c8..f1cfc77ac1 100644\n--- a/django/db/models/sql/query.py\n+++ b/django/db/models/sql/query.py\n@@ -548,8 +548,98 @@ class Query(BaseExpression):\n     def get_count(self, using):\n         \"\"\"\n         Perform a COUNT() query using the current filter constraints.\n+\n+        Strip out annotations that are not referenced by filters, other\n+        annotations or ordering before performing the count so that we avoid\n+        unnecessary work in the database.\n         \"\"\"\n         obj = self.clone()\n+\n+        # Helper to recursively collect Ref references from expressions.\n+        def _collect_refs(expr, refs):\n+            from django.db.models.expressions import Ref\n+            if expr is None:\n+                return\n+            if isinstance(expr, Ref):\n+                refs.add(expr.refs)\n+                return\n+            get_src = getattr(expr, \"get_source_expressions\", None)\n+            if callable(get_src):\n+                for sub in get_src() or ():\n+                    _collect_refs(sub, refs)\n+                return\n+            children = getattr(expr, \"children\", None)\n+            if children:\n+                for c in children:\n+                    _collect_refs(c, refs)\n+\n+        used = set()\n+\n+        # Collect refs from WHERE clause leaves.\n+        try:\n+            leaves = obj.where.leaves()\n+        except Exception:\n+            leaves = ()\n+        for leaf in leaves:\n+            get_src = getattr(leaf, \"get_source_expressions\", None)\n+            if callable(get_src):\n+                for expr in get_src() or ():\n+                    _collect_refs(expr, used)\n+            else:\n+                for attr in (\"lhs\", \"rhs\"):\n+                    expr = getattr(leaf, attr, None)\n+                    if expr is not None:\n+                        _collect_refs(expr, used)\n+\n+        # Collect refs from ordering (string names or expressions).\n+        for ordering in getattr(obj, \"order_by\", ()):\n+            if isinstance(ordering, str):\n+                name = ordering.lstrip(\"-\")\n+                if name in obj.annotations:\n+                    used.add(name)\n+            else:\n+                _collect_refs(ordering, used)\n+        for ordering in getattr(obj, \"extra_order_by\", ()):\n+            if isinstance(ordering, str):\n+                name = ordering.lstrip(\"-\")\n+                if name in obj.annotations:\n+                    used.add(name)\n+            else:\n+                _collect_refs(ordering, used)\n+\n+        # If any annotations are referenced, include annotations they depend on.\n+        added = True\n+        while added:\n+            added = False\n+            for alias, annotation in list(obj.annotations.items()):\n+                if alias in used:\n+                    before = len(used)\n+                    get_src = getattr(annotation, \"get_source_expressions\", None)\n+                    if callable(get_src):\n+                        for expr in get_src() or ():\n+                            _collect_refs(expr, used)\n+                    else:\n+                        _collect_refs(annotation, used)\n+                    if len(used) != before:\n+                        added = True\n+\n+        # Keep annotations explicitly selected by mask.\n+        if obj.annotation_select_mask:\n+            used.update(obj.annotation_select_mask)\n+\n+        # Prune annotations that are not used. Keep summaries just in case.\n+        keep = set()\n+        for alias, annotation in obj.annotations.items():\n+            if alias in used or getattr(annotation, \"is_summary\", False):\n+                keep.add(alias)\n+\n+        if keep:\n+            obj.annotations = {k: v for k, v in obj.annotations.items() if k in keep}\n+            obj.set_annotation_mask(keep)\n+        else:\n+            obj.annotations = {}\n+            obj.set_annotation_mask(set())\n+\n         obj.add_annotation(Count(\"*\"), alias=\"__count\", is_summary=True)\n         return obj.get_aggregation(using, [\"__count\"])[\"__count\"]\n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 28,
+    "agent_cost": 0.043001950000000004,
+    "agent_calls": 28,
+    "agent_input_tokens": 502880,
+    "agent_output_tokens": 12131,
+    "agent_time": 220.3794412612915,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 28
+  }
+]

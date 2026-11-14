@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py\nindex a791908caf..305bc05615 100644\n--- a/django/db/models/sql/compiler.py\n+++ b/django/db/models/sql/compiler.py\n@@ -432,6 +432,11 @@ class SQLCompiler:\n                         *self.query.values_select,\n                         *self.query.annotation_select,\n                     ))\n+                    # Clear ordering from the combined part since we're overriding\n+                    # the select list; ORDER BY terms may reference column positions\n+                    # that are no longer valid after set_values().\n+                    compiler.query.clear_ordering(True)\n+\n                 part_sql, part_args = compiler.as_sql()\n                 if compiler.query.combinator:\n                     # Wrap in a subquery if wrapping in parentheses isn't\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 17,
+    "agent_cost": 0.019233549999999995,
+    "agent_calls": 17,
+    "agent_input_tokens": 187499,
+    "agent_output_tokens": 5101,
+    "agent_time": 90.20153880119324,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 17
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py\nindex a791908caf..561653c935 100644\n--- a/django/db/models/sql/compiler.py\n+++ b/django/db/models/sql/compiler.py\n@@ -432,6 +432,9 @@ class SQLCompiler:\n                         *self.query.values_select,\n                         *self.query.annotation_select,\n                     ))\n+                    # Clear ordering on subqueries when forcing a select list for combined queries\n+                    compiler.query.order_by = ()\n+                    compiler.query.extra_order_by = ()\n                 part_sql, part_args = compiler.as_sql()\n                 if compiler.query.combinator:\n                     # Wrap in a subquery if wrapping in parentheses isn't\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 21,
+    "agent_cost": 0.034979699999999996,
+    "agent_calls": 21,
+    "agent_input_tokens": 236082,
+    "agent_output_tokens": 12042,
+    "agent_time": 193.8204061985016,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 21
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/models/expressions.py b/django/db/models/expressions.py\nindex 36f88f99ec..5160ed68e8 100644\n--- a/django/db/models/expressions.py\n+++ b/django/db/models/expressions.py\n@@ -693,6 +693,15 @@ class RawSQL(Expression):\n     def as_sql(self, compiler, connection):\n         return '(%s)' % self.sql, self.params\n \n+\n+class UnquotedRawSQL(RawSQL):\n+    \"\"\"RawSQL variant that does not wrap the SQL in parentheses.\n+\n+    Used for ORDER BY numeric positional references.\n+    \"\"\"\n+    def as_sql(self, compiler, connection):\n+        return self.sql, self.params\n+\n     def get_group_by_cols(self, alias=None):\n         return [self]\n \ndiff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py\nindex a791908caf..846b17814a 100644\n--- a/django/db/models/sql/compiler.py\n+++ b/django/db/models/sql/compiler.py\n@@ -5,7 +5,7 @@ from itertools import chain\n \n from django.core.exceptions import EmptyResultSet, FieldError\n from django.db.models.constants import LOOKUP_SEP\n-from django.db.models.expressions import OrderBy, Random, RawSQL, Ref, Value\n+from django.db.models.expressions import OrderBy, Random, RawSQL, Ref, Value, UnquotedRawSQL\n from django.db.models.functions import Cast\n from django.db.models.query_utils import QueryWrapper, select_related_descend\n from django.db.models.sql.constants import (\n@@ -353,7 +353,7 @@ class SQLCompiler:\n                     elif col_alias:\n                         continue\n                     if src == sel_expr:\n-                        resolved.set_source_expressions([RawSQL('%d' % (idx + 1), ())])\n+                        resolved.set_source_expressions([UnquotedRawSQL('%d' % (idx + 1), ())])\n                         break\n                 else:\n                     raise DatabaseError('ORDER BY term does not match any column in the result set.')\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 15,
+    "agent_cost": 0.03419995,
+    "agent_calls": 15,
+    "agent_input_tokens": 192563,
+    "agent_output_tokens": 10180,
+    "agent_time": 157.75990962982178,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 15
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py\nindex a791908caf..b860bce21a 100644\n--- a/django/db/models/sql/compiler.py\n+++ b/django/db/models/sql/compiler.py\n@@ -409,10 +409,19 @@ class SQLCompiler:\n \n     def get_combinator_sql(self, combinator, all):\n         features = self.connection.features\n-        compilers = [\n-            query.get_compiler(self.using, self.connection)\n-            for query in self.query.combined_queries if not query.is_empty()\n-        ]\n+        # Clone combined queries before creating compilers for them. Cloning\n+        # prevents mutations to the original Query objects (for example,\n+        # when values() or order_by() are applied later) from affecting the\n+        # compiler state used to build the combined SQL. See #29692.\n+        compilers = []\n+        for query in self.query.combined_queries:\n+            if query.is_empty():\n+                continue\n+            # Use a lightweight clone of the query to avoid altering the\n+            # original query instance while compiling the parts of a\n+            # compound statement.\n+            cloned_query = query.clone()\n+            compilers.append(cloned_query.get_compiler(self.using, self.connection))\n         if not features.supports_slicing_ordering_in_compound:\n             for query, compiler in zip(self.query.combined_queries, compilers):\n                 if query.low_mark or query.high_mark:\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 28,
+    "agent_cost": 0.0602912,
+    "agent_calls": 28,
+    "agent_input_tokens": 549512,
+    "agent_output_tokens": 15903,
+    "agent_time": 246.61059403419495,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 28
+  }
+]

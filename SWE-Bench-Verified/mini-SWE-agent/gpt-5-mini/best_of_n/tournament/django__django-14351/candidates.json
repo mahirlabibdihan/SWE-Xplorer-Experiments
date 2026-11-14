@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/models/sql/where.py b/django/db/models/sql/where.py\nindex 795eff8395..947eae65bc 100644\n--- a/django/db/models/sql/where.py\n+++ b/django/db/models/sql/where.py\n@@ -243,6 +243,24 @@ class SubqueryConstraint:\n \n     def as_sql(self, compiler, connection):\n         query = self.query_object\n-        query.set_values(self.targets)\n+        # Try to restrict the subquery to the requested target fields. In some\n+        # cases the requested targets may not resolve to model field names\n+        # (for example when column names rather than field names are passed in),\n+        # which would cause set_values() to select the model's default columns\n+        # (all concrete fields) and lead to invalid multi-column subqueries.\n+        # To be defensive, catch FieldError here and fall back to selecting\n+        # only the primary key of the subquery model.\n+        try:\n+            query.set_values(self.targets)\n+        except Exception as e:\n+            # Import locally to avoid top-level import cycles; only handle FieldError.\n+            from django.core.exceptions import FieldError\n+            if isinstance(e, FieldError):\n+                query.clear_select_clause()\n+                # Ensure at least the primary key is selected to make the subquery\n+                # return a single column.\n+                query.add_fields([query.model._meta.pk.name], True)\n+            else:\n+                raise\n         query_compiler = query.get_compiler(connection=connection)\n         return query_compiler.as_subquery_condition(self.alias, self.columns, compiler)\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 26,
+    "agent_cost": 0.0487889,
+    "agent_calls": 26,
+    "agent_input_tokens": 547970,
+    "agent_output_tokens": 9783,
+    "agent_time": 153.95149874687195,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 26
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/models/fields/related_lookups.py b/django/db/models/fields/related_lookups.py\nindex d745ecd5f9..7d59bb2e47 100644\n--- a/django/db/models/fields/related_lookups.py\n+++ b/django/db/models/fields/related_lookups.py\n@@ -86,7 +86,7 @@ class RelatedIn(In):\n                     AND)\n             return root_constraint.as_sql(compiler, connection)\n         else:\n-            if (not getattr(self.rhs, 'has_select_fields', True) and\n+            if ((getattr(self.rhs, 'default_cols', False) or not getattr(self.rhs, 'has_select_fields', True)) and\n                     not getattr(self.lhs.field.target_field, 'primary_key', False)):\n                 self.rhs.clear_select_clause()\n                 if (getattr(self.lhs.output_field, 'primary_key', False) and\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 20,
+    "agent_cost": 0.028786649999999997,
+    "agent_calls": 20,
+    "agent_input_tokens": 320253,
+    "agent_output_tokens": 7443,
+    "agent_time": 145.9304656982422,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 20
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py\nindex 7264929da8..7e326bcce9 100644\n--- a/django/db/models/sql/compiler.py\n+++ b/django/db/models/sql/compiler.py\n@@ -689,6 +689,20 @@ class SQLCompiler:\n             opts = self.query.get_meta()\n         only_load = self.deferred_to_columns()\n         start_alias = start_alias or self.query.get_initial_alias()\n+        # When this Query is used as a subquery (for example in an __in lookup),\n+        # returning all default columns may produce a subquery that yields\n+        # multiple columns and lead to SQL errors like\n+        # \"subquery must return only one column\". In that common case we only\n+        # need the primary key column from the subquery.\n+        if getattr(self.query, \"subquery\", False):\n+            pk = opts.pk\n+            try:\n+                return [pk.get_col(start_alias)]\n+            except Exception:\n+                # Fall back to the regular behavior if anything unexpected\n+                # happens when getting the pk column (defensive).\n+                pass\n+\n         # The 'seen_models' is used to optimize checking the needed parent\n         # alias for a given field. This also includes None -> start_alias to\n         # be used by local fields.\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 12,
+    "agent_cost": 0.016024,
+    "agent_calls": 12,
+    "agent_input_tokens": 124520,
+    "agent_output_tokens": 5119,
+    "agent_time": 74.0203230381012,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 12
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/db/models/lookups.py b/django/db/models/lookups.py\nindex 5089737034..53eee53736 100644\n--- a/django/db/models/lookups.py\n+++ b/django/db/models/lookups.py\n@@ -401,7 +401,7 @@ class In(FieldGetDbPrepValueIterableMixin, BuiltinLookup):\n             placeholder = '(' + ', '.join(sqls) + ')'\n             return (placeholder, sqls_params)\n         else:\n-            if not getattr(self.rhs, 'has_select_fields', True):\n+            if not getattr(self.rhs, 'values_select', ()):\n                 self.rhs.clear_select_clause()\n                 self.rhs.add_fields(['pk'])\n             return super().process_rhs(compiler, connection)\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 21,
+    "agent_cost": 0.03875835,
+    "agent_calls": 21,
+    "agent_input_tokens": 329619,
+    "agent_output_tokens": 11273,
+    "agent_time": 186.75804710388184,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 21
+  }
+]

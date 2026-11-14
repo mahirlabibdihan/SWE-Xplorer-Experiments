@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "",
+    "status": "empty",
+    "resolved": false,
+    "steps": 11,
+    "agent_cost": 0.015266000000000002,
+    "agent_calls": 11,
+    "agent_input_tokens": 105464,
+    "agent_output_tokens": 4602,
+    "agent_time": 87.17061400413513,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 11
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/models/deletion.py b/django/db/models/deletion.py\nindex 3a462f1c4c..436fb11653 100644\n--- a/django/db/models/deletion.py\n+++ b/django/db/models/deletion.py\n@@ -234,7 +234,7 @@ class Collector:\n         \"\"\"\n         return related.related_model._base_manager.using(self.using).filter(\n             **{\"%s__in\" % related.field.name: objs}\n-        )\n+        ).only(related.related_model._meta.pk.name)\n \n     def instances_with_model(self):\n         for model, instances in self.data.items():\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 20,
+    "agent_cost": 0.025637250000000004,
+    "agent_calls": 20,
+    "agent_input_tokens": 220597,
+    "agent_output_tokens": 8140,
+    "agent_time": 148.9333794116974,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 20
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/models/deletion.py b/django/db/models/deletion.py\nindex 3a462f1c4c..cbab477a37 100644\n--- a/django/db/models/deletion.py\n+++ b/django/db/models/deletion.py\n@@ -231,10 +231,18 @@ class Collector:\n     def related_objects(self, related, objs):\n         \"\"\"\n         Get a QuerySet of objects related to `objs` via the relation `related`.\n+        Only load the primary key and the linking field to avoid fetching\n+        unnecessary large or binary/text fields when performing deletes.\n         \"\"\"\n-        return related.related_model._base_manager.using(self.using).filter(\n+        qs = related.related_model._base_manager.using(self.using).filter(\n             **{\"%s__in\" % related.field.name: objs}\n         )\n+        try:\n+            pk_name = related.related_model._meta.pk.name\n+            link_field = related.field.name\n+            return qs.only(pk_name, link_field)\n+        except Exception:\n+            return qs\n \n     def instances_with_model(self):\n         for model, instances in self.data.items():\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 17,
+    "agent_cost": 0.030422700000000004,
+    "agent_calls": 17,
+    "agent_input_tokens": 200126,
+    "agent_output_tokens": 10658,
+    "agent_time": 224.7002854347229,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 17
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/db/models/deletion.py b/django/db/models/deletion.py\nindex 3a462f1c4c..79f1a46315 100644\n--- a/django/db/models/deletion.py\n+++ b/django/db/models/deletion.py\n@@ -227,102 +227,14 @@ class Collector:\n                     # It's something like generic foreign key.\n                     sub_objs = field.bulk_related_objects(new_objs, self.using)\n                     self.collect(sub_objs, source=model, nullable=True)\n-\n     def related_objects(self, related, objs):\n         \"\"\"\n         Get a QuerySet of objects related to `objs` via the relation `related`.\n+        Only load the primary key to avoid fetching large unnecessary fields during deletes.\n         \"\"\"\n-        return related.related_model._base_manager.using(self.using).filter(\n+        qs = related.related_model._base_manager.using(self.using).filter(\n             **{\"%s__in\" % related.field.name: objs}\n         )\n+        pk_name = related.related_model._meta.pk.name\n+        return qs.only(pk_name)\n \n-    def instances_with_model(self):\n-        for model, instances in self.data.items():\n-            for obj in instances:\n-                yield model, obj\n-\n-    def sort(self):\n-        sorted_models = []\n-        concrete_models = set()\n-        models = list(self.data)\n-        while len(sorted_models) < len(models):\n-            found = False\n-            for model in models:\n-                if model in sorted_models:\n-                    continue\n-                dependencies = self.dependencies.get(model._meta.concrete_model)\n-                if not (dependencies and dependencies.difference(concrete_models)):\n-                    sorted_models.append(model)\n-                    concrete_models.add(model._meta.concrete_model)\n-                    found = True\n-            if not found:\n-                return\n-        self.data = {model: self.data[model] for model in sorted_models}\n-\n-    def delete(self):\n-        # sort instance collections\n-        for model, instances in self.data.items():\n-            self.data[model] = sorted(instances, key=attrgetter(\"pk\"))\n-\n-        # if possible, bring the models in an order suitable for databases that\n-        # don't support transactions or cannot defer constraint checks until the\n-        # end of a transaction.\n-        self.sort()\n-        # number of objects deleted for each model label\n-        deleted_counter = Counter()\n-\n-        # Optimize for the case with a single obj and no dependencies\n-        if len(self.data) == 1 and len(instances) == 1:\n-            instance = list(instances)[0]\n-            if self.can_fast_delete(instance):\n-                with transaction.mark_for_rollback_on_error():\n-                    count = sql.DeleteQuery(model).delete_batch([instance.pk], self.using)\n-                setattr(instance, model._meta.pk.attname, None)\n-                return count, {model._meta.label: count}\n-\n-        with transaction.atomic(using=self.using, savepoint=False):\n-            # send pre_delete signals\n-            for model, obj in self.instances_with_model():\n-                if not model._meta.auto_created:\n-                    signals.pre_delete.send(\n-                        sender=model, instance=obj, using=self.using\n-                    )\n-\n-            # fast deletes\n-            for qs in self.fast_deletes:\n-                count = qs._raw_delete(using=self.using)\n-                deleted_counter[qs.model._meta.label] += count\n-\n-            # update fields\n-            for model, instances_for_fieldvalues in self.field_updates.items():\n-                for (field, value), instances in instances_for_fieldvalues.items():\n-                    query = sql.UpdateQuery(model)\n-                    query.update_batch([obj.pk for obj in instances],\n-                                       {field.name: value}, self.using)\n-\n-            # reverse instance collections\n-            for instances in self.data.values():\n-                instances.reverse()\n-\n-            # delete instances\n-            for model, instances in self.data.items():\n-                query = sql.DeleteQuery(model)\n-                pk_list = [obj.pk for obj in instances]\n-                count = query.delete_batch(pk_list, self.using)\n-                deleted_counter[model._meta.label] += count\n-\n-                if not model._meta.auto_created:\n-                    for obj in instances:\n-                        signals.post_delete.send(\n-                            sender=model, instance=obj, using=self.using\n-                        )\n-\n-        # update collected instances\n-        for instances_for_fieldvalues in self.field_updates.values():\n-            for (field, value), instances in instances_for_fieldvalues.items():\n-                for obj in instances:\n-                    setattr(obj, field.attname, value)\n-        for model, instances in self.data.items():\n-            for instance in instances:\n-                setattr(instance, model._meta.pk.attname, None)\n-        return sum(deleted_counter.values()), dict(deleted_counter)\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 26,
+    "agent_cost": 0.04563144999999999,
+    "agent_calls": 26,
+    "agent_input_tokens": 369769,
+    "agent_output_tokens": 15633,
+    "agent_time": 248.4713363647461,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 26
+  }
+]

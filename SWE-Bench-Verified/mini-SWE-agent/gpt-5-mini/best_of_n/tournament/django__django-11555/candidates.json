@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py\nindex eaccc96d7d..f08c0bcbb6 100644\n--- a/django/db/models/sql/compiler.py\n+++ b/django/db/models/sql/compiler.py\n@@ -704,6 +704,14 @@ class SQLCompiler:\n         not be) and column name for ordering by the given 'name' parameter.\n         The 'name' is of the form 'field1__field2__...__fieldN'.\n         \"\"\"\n+        # Accept expression objects in ordering (e.g., Meta.ordering may include expressions).\n+        if hasattr(name, 'resolve_expression'):\n+            # Preserve OrderBy instances, otherwise wrap the expression with OrderBy\n+            from django.db.models.expressions import OrderBy\n+            if isinstance(name, OrderBy):\n+                return [(name, False)]\n+            descending = (default_order == 'DESC')\n+            return [(OrderBy(name, descending=descending), False)]\n         name, order = get_order_dir(name, default_order)\n         descending = order == 'DESC'\n         pieces = name.split(LOOKUP_SEP)\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 18,
+    "agent_cost": 0.026800100000000004,
+    "agent_calls": 18,
+    "agent_input_tokens": 119218,
+    "agent_output_tokens": 10493,
+    "agent_time": 185.52154803276062,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 18
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/models/sql/query.py b/django/db/models/sql/query.py\nindex e15e64cde4..f960535b34 100644\n--- a/django/db/models/sql/query.py\n+++ b/django/db/models/sql/query.py\n@@ -23,7 +23,7 @@ from django.db import DEFAULT_DB_ALIAS, NotSupportedError, connections\n from django.db.models.aggregates import Count\n from django.db.models.constants import LOOKUP_SEP\n from django.db.models.expressions import (\n-    BaseExpression, Col, F, OuterRef, Ref, SimpleCol,\n+    BaseExpression, Col, F, OuterRef, Ref, SimpleCol, OrderBy,\n )\n from django.db.models.fields import Field\n from django.db.models.fields.related_lookups import MultiColSource\n@@ -2218,11 +2218,20 @@ def get_order_dir(field, default='ASC'):\n     prefix) should sort. The '-' prefix always sorts the opposite way.\n     \"\"\"\n     dirn = ORDER_DIR[default]\n-    if field[0] == '-':\n+    # Handle explicit OrderBy expressions by returning their inner expression\n+    # and the explicit direction.\n+    if 'OrderBy' in globals() and isinstance(field, OrderBy):\n+        expr = field.expression\n+        return expr, 'DESC' if field.descending else 'ASC'\n+    # If the field is an expression (non-string), return it with the default direction.\n+    if not isinstance(field, str):\n+        return field, dirn[0]\n+    if field and field[0] == '-':\n         return field[1:], dirn[1]\n     return field, dirn[0]\n \n \n+\n def add_to_dict(data, key, value):\n     \"\"\"\n     Add \"value\" to the set of values for \"key\", whether or not \"key\" already\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 12,
+    "agent_cost": 0.020450949999999996,
+    "agent_calls": 12,
+    "agent_input_tokens": 82639,
+    "agent_output_tokens": 7830,
+    "agent_time": 131.35876846313477,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 12
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/models/sql/query.py b/django/db/models/sql/query.py\nindex e15e64cde4..a3fe607d75 100644\n--- a/django/db/models/sql/query.py\n+++ b/django/db/models/sql/query.py\n@@ -2209,20 +2209,43 @@ class Query(BaseExpression):\n         ) or field.null\n \n \n+\n def get_order_dir(field, default='ASC'):\n     \"\"\"\n     Return the field name and direction for an order specification. For\n     example, '-foo' is returned as ('foo', 'DESC').\n \n-    The 'default' param is used to indicate which way no prefix (or a '+'\n-    prefix) should sort. The '-' prefix always sorts the opposite way.\n+    The 'default' param is used to indicate which way no prefix (or a '+')\n+    prefix should sort. The '-' prefix always sorts the opposite way.\n+\n+    This function is made tolerant of expression objects (such as OrderBy)\n+    which may be present in Meta.ordering or other ordering inputs. In that\n+    case, return the expression (or inner expression for OrderBy) together\n+    with the appropriate direction.\n     \"\"\"\n     dirn = ORDER_DIR[default]\n-    if field[0] == '-':\n+    # Try to handle expression objects gracefully.\n+    # OrderBy is handled specially to return its inner expression and direction.\n+    try:\n+        from django.db.models.expressions import OrderBy as _OrderBy\n+    except Exception:\n+        _OrderBy = None\n+\n+    # If the field is not a string, treat it as an expression-like object.\n+    if not isinstance(field, str):\n+        if _OrderBy is not None and isinstance(field, _OrderBy):\n+            return (field.expression, 'DESC' if field.descending else 'ASC')\n+        # Respect a generic 'descending' attribute if present on the object.\n+        if hasattr(field, 'descending'):\n+            return (field, 'DESC' if field.descending else 'ASC')\n+        # Fallback: return the object and the default direction.\n+        return (field, dirn[0])\n+\n+    # Handle string form where a leading '-' indicates descending order.\n+    if field and field[0] == '-':\n         return field[1:], dirn[1]\n     return field, dirn[0]\n \n-\n def add_to_dict(data, key, value):\n     \"\"\"\n     Add \"value\" to the set of values for \"key\", whether or not \"key\" already\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 20,
+    "agent_cost": 0.026588849999999997,
+    "agent_calls": 20,
+    "agent_input_tokens": 148373,
+    "agent_output_tokens": 9911,
+    "agent_time": 181.5727698802948,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 20
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/db/models/sql/query.py b/django/db/models/sql/query.py\nindex e15e64cde4..edd58c20ed 100644\n--- a/django/db/models/sql/query.py\n+++ b/django/db/models/sql/query.py\n@@ -2210,15 +2210,25 @@ class Query(BaseExpression):\n \n \n def get_order_dir(field, default='ASC'):\n-    \"\"\"\n-    Return the field name and direction for an order specification. For\n+    \"\"\"Return the field name and direction for an order specification. For\n     example, '-foo' is returned as ('foo', 'DESC').\n \n     The 'default' param is used to indicate which way no prefix (or a '+'\n     prefix) should sort. The '-' prefix always sorts the opposite way.\n+\n+    This function also accepts expression objects (e.g. OrderBy). If an\n+    expression is provided, return it along with its explicit direction when\n+    available, otherwise use the provided default.\n     \"\"\"\n     dirn = ORDER_DIR[default]\n-    if field[0] == '-':\n+    # If field is not a string, treat it as an expression (OrderBy, Ref, etc.)\n+    if not isinstance(field, str):\n+        # OrderBy exposes a 'descending' attribute; honor it if present.\n+        if hasattr(field, 'descending'):\n+            return field, ('DESC' if field.descending else 'ASC')\n+        # Fallback to the default ordering direction for unknown objects.\n+        return field, dirn[0]\n+    if field and field[0] == '-':\n         return field[1:], dirn[1]\n     return field, dirn[0]\n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 13,
+    "agent_cost": 0.01752005,
+    "agent_calls": 13,
+    "agent_input_tokens": 92850,
+    "agent_output_tokens": 6227,
+    "agent_time": 110.65833115577698,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 13
+  }
+]

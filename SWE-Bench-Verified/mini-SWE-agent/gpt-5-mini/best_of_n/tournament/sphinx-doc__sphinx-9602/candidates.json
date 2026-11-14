@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/sphinx/util/typing.py b/sphinx/util/typing.py\nindex cf4318cda..124c482f8 100644\n--- a/sphinx/util/typing.py\n+++ b/sphinx/util/typing.py\n@@ -177,7 +177,29 @@ def _restify_py37(cls: Optional[Type]) -> str:\n             args = ', '.join(restify(a) for a in cls.__args__[:-1])\n             text += r\"\\ [[%s], %s]\" % (args, restify(cls.__args__[-1]))\n         elif cls.__module__ == 'typing' and getattr(origin, '_name', None) == 'Literal':\n-            text += r\"\\ [%s]\" % ', '.join(repr(a) for a in cls.__args__)\n+            # Format Literal arguments so that identifier-like literal values\n+            # (e.g. True, False) are rendered as inline literals to avoid\n+            # being resolved as cross-reference targets by nitpick.\n+            def _format_literal(a):\n+                # booleans must be handled before numeric check because bool is\n+                # a subclass of int; wrap them in inline literal markup.\n+                if isinstance(a, bool):\n+                    return '``%s``' % repr(a)\n+                # keep string and numeric representations as-is\n+                if isinstance(a, str):\n+                    return repr(a)\n+                if isinstance(a, (int, float, complex)):\n+                    return repr(a)\n+                if a is None:\n+                    return 'None'\n+                s = repr(a)\n+                # wrap identifier-like tokens in inline literal markup so\n+                # Sphinx won't try to resolve them as objects\n+                if s.isidentifier():\n+                    return '``%s``' % s\n+                return s\n+            text += r\"\\ [%s]\" % ', '.join(_format_literal(a) for a in cls.__args__)\n+\n         elif cls.__args__:\n             text += r\"\\ [%s]\" % \", \".join(restify(a) for a in cls.__args__)\n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 23,
+    "agent_cost": 0.052973299999999994,
+    "agent_calls": 23,
+    "agent_input_tokens": 400730,
+    "agent_output_tokens": 18069,
+    "agent_time": 239.2950222492218,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 23
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/sphinx/util/typing.py b/sphinx/util/typing.py\nindex cf4318cda..8291a06bc 100644\n--- a/sphinx/util/typing.py\n+++ b/sphinx/util/typing.py\n@@ -177,7 +177,7 @@ def _restify_py37(cls: Optional[Type]) -> str:\n             args = ', '.join(restify(a) for a in cls.__args__[:-1])\n             text += r\"\\ [[%s], %s]\" % (args, restify(cls.__args__[-1]))\n         elif cls.__module__ == 'typing' and getattr(origin, '_name', None) == 'Literal':\n-            text += r\"\\ [%s]\" % ', '.join(repr(a) for a in cls.__args__)\n+            text += r\"\\ [%s]\" % ', '.join('``%s``' % repr(a) for a in cls.__args__)\n         elif cls.__args__:\n             text += r\"\\ [%s]\" % \", \".join(restify(a) for a in cls.__args__)\n \n@@ -381,7 +381,7 @@ def _stringify_py37(annotation: Any) -> str:\n             returns = stringify(annotation.__args__[-1])\n             return '%s[[%s], %s]' % (qualname, args, returns)\n         elif qualname == 'Literal':\n-            args = ', '.join(repr(a) for a in annotation.__args__)\n+            args = ', '.join('``%s``' % repr(a) for a in annotation.__args__)\n             return '%s[%s]' % (qualname, args)\n         elif str(annotation).startswith('typing.Annotated'):  # for py39+\n             return stringify(annotation.__args__[0])\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 15,
+    "agent_cost": 0.026488349999999997,
+    "agent_calls": 15,
+    "agent_input_tokens": 130539,
+    "agent_output_tokens": 10074,
+    "agent_time": 273.732709646225,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 15
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/sphinx/domains/python.py b/sphinx/domains/python.py\nindex 9875a9f4b..94534a071 100644\n--- a/sphinx/domains/python.py\n+++ b/sphinx/domains/python.py\n@@ -109,7 +109,7 @@ def type_to_xref(text: str, env: BuildEnvironment = None) -> addnodes.pending_xr\n \n def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Node]:\n     \"\"\"Parse type annotation.\"\"\"\n-    def unparse(node: ast.AST) -> List[Node]:\n+    def unparse(node: ast.AST, in_literal: bool = False) -> List[Node]:\n         if isinstance(node, ast.Attribute):\n             return [nodes.Text(\"%s.%s\" % (unparse(node.value)[0], node.attr))]\n         elif isinstance(node, ast.BinOp):\n@@ -123,6 +123,12 @@ def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Nod\n             if node.value is Ellipsis:\n                 return [addnodes.desc_sig_punctuation('', \"...\")]\n             else:\n+                # If this constant is inside a typing.Literal[...] expression,\n+                # render it as a literal node (so it won't be converted to a\n+                # cross-reference). Otherwise render it as text so that names\n+                # like None become cross-references to types as before.\n+                if in_literal:\n+                    return [nodes.literal('', repr(node.value))]\n                 return [nodes.Text(node.value)]\n         elif isinstance(node, ast.Expr):\n             return unparse(node.value)\n@@ -145,9 +151,17 @@ def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Nod\n         elif isinstance(node, ast.Name):\n             return [nodes.Text(node.id)]\n         elif isinstance(node, ast.Subscript):\n+            # Detect typing.Literal[...] so we can render its arguments as\n+            # literal values (preventing them from becoming cross-references).\n+            is_literal_base = False\n+            if isinstance(node.value, ast.Name) and getattr(node.value, 'id', None) == 'Literal':\n+                is_literal_base = True\n+            if isinstance(node.value, ast.Attribute) and getattr(node.value, 'attr', None) == 'Literal':\n+                is_literal_base = True\n+\n             result = unparse(node.value)\n             result.append(addnodes.desc_sig_punctuation('', '['))\n-            result.extend(unparse(node.slice))\n+            result.extend(unparse(node.slice, in_literal=is_literal_base))\n             result.append(addnodes.desc_sig_punctuation('', ']'))\n             return result\n         elif isinstance(node, ast.Tuple):\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 19,
+    "agent_cost": 0.0369346,
+    "agent_calls": 19,
+    "agent_input_tokens": 358060,
+    "agent_output_tokens": 10113,
+    "agent_time": 165.41964888572693,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 19
+  },
+  {
+    "run": "bon_r4",
+    "patch": "",
+    "status": "empty",
+    "resolved": false,
+    "steps": 30,
+    "agent_cost": 0.06682509999999998,
+    "agent_calls": 30,
+    "agent_input_tokens": 633878,
+    "agent_output_tokens": 20317,
+    "agent_time": 444.57874035835266,
+    "exit_status": "LimitsExceeded",
+    "dup_of": null,
+    "n_traj_steps": 30
+  }
+]

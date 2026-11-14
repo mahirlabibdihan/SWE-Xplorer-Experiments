@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py\nindex 04e430a42e..8207261440 100644\n--- a/django/db/models/sql/compiler.py\n+++ b/django/db/models/sql/compiler.py\n@@ -129,6 +129,17 @@ class SQLCompiler:\n             # Skip References to the select clause, as all expressions in the\n             # select clause are already part of the group by.\n             if not is_ref:\n+                # Skip ordering by Random() since it doesn't affect grouping.\n+                def _contains_random(expression):\n+                    from django.db.models.functions import Random\n+                    if isinstance(expression, Random):\n+                        return True\n+                    for src in getattr(expression, 'get_source_expressions', lambda: [])() or []:\n+                        if src and _contains_random(src):\n+                            return True\n+                    return False\n+                if _contains_random(expr):\n+                    continue\n                 expressions.extend(expr.get_group_by_cols())\n         having_group_by = self.having.get_group_by_cols() if self.having else ()\n         for expr in having_group_by:\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 12,
+    "agent_cost": 0.0161699,
+    "agent_calls": 12,
+    "agent_input_tokens": 116976,
+    "agent_output_tokens": 5427,
+    "agent_time": 81.42135214805603,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 12
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py\nindex 04e430a42e..e19fd99972 100644\n--- a/django/db/models/sql/compiler.py\n+++ b/django/db/models/sql/compiler.py\n@@ -128,8 +128,19 @@ class SQLCompiler:\n         for expr, (sql, params, is_ref) in order_by:\n             # Skip References to the select clause, as all expressions in the\n             # select clause are already part of the group by.\n-            if not is_ref:\n-                expressions.extend(expr.get_group_by_cols())\n+            # Skip order_by expressions that contain aggregates or are references.\n+            if getattr(expr, 'contains_aggregate', False):\n+                continue\n+            if is_ref:\n+                continue\n+            # Avoid adding Random() expressions to GROUP BY - random ordering\n+            # shouldn't affect grouping. Iterate source expressions and\n+            # add their group_by cols unless the source is Random().\n+            for source in expr.get_source_expressions():\n+                if source is None or isinstance(source, Random):\n+                    continue\n+                expressions.extend(source.get_group_by_cols())\n+\n         having_group_by = self.having.get_group_by_cols() if self.having else ()\n         for expr in having_group_by:\n             expressions.append(expr)\ndiff --git a/testapp/__init__.py b/testapp/__init__.py\nnew file mode 100644\nindex 0000000000..e69de29bb2\ndiff --git a/testapp/models.py b/testapp/models.py\nnew file mode 100644\nindex 0000000000..ec41931640\n--- /dev/null\n+++ b/testapp/models.py\n@@ -0,0 +1,6 @@\n+\n+from django.db import models\n+class Thing(models.Model):\n+    pass\n+class Related(models.Model):\n+    thing = models.ForeignKey(Thing, models.CASCADE, related_name='related')\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 17,
+    "agent_cost": 0.04086404,
+    "agent_calls": 17,
+    "agent_input_tokens": 174924,
+    "agent_output_tokens": 14547,
+    "agent_time": 150.38036727905273,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 17
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py\nindex 04e430a42e..76c869f8fc 100644\n--- a/django/db/models/sql/compiler.py\n+++ b/django/db/models/sql/compiler.py\n@@ -128,8 +128,14 @@ class SQLCompiler:\n         for expr, (sql, params, is_ref) in order_by:\n             # Skip References to the select clause, as all expressions in the\n             # select clause are already part of the group by.\n-            if not is_ref:\n-                expressions.extend(expr.get_group_by_cols())\n+            if expr.contains_aggregate:\n+                continue\n+            if is_ref:\n+                continue\n+            # Skip Random() ordering expressions; they should not affect GROUP BY.\n+            if isinstance(expr, Random):\n+                continue\n+            expressions.extend(expr.get_group_by_cols())\n         having_group_by = self.having.get_group_by_cols() if self.having else ()\n         for expr in having_group_by:\n             expressions.append(expr)\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 15,
+    "agent_cost": 0.017590900000000003,
+    "agent_calls": 15,
+    "agent_input_tokens": 116754,
+    "agent_output_tokens": 6486,
+    "agent_time": 99.38856863975525,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 15
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py\nindex 04e430a42e..83f3fe6384 100644\n--- a/django/db/models/sql/compiler.py\n+++ b/django/db/models/sql/compiler.py\n@@ -128,8 +128,17 @@ class SQLCompiler:\n         for expr, (sql, params, is_ref) in order_by:\n             # Skip References to the select clause, as all expressions in the\n             # select clause are already part of the group by.\n-            if not is_ref:\n-                expressions.extend(expr.get_group_by_cols())\n+            if is_ref:\n+                continue\n+            # Skip ordering terms that contain aggregates.\n+            if getattr(expr, 'contains_aggregate', False):\n+                continue\n+            # Unwrap source expressions (e.g. OrderBy) and add their GROUP BY\n+            # cols, but ignore Random() since it should not affect grouping.\n+            for source in expr.get_source_expressions():\n+                if isinstance(source, Random):\n+                    continue\n+                expressions.extend(source.get_group_by_cols())\n         having_group_by = self.having.get_group_by_cols() if self.having else ()\n         for expr in having_group_by:\n             expressions.append(expr)\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 23,
+    "agent_cost": 0.03294945,
+    "agent_calls": 23,
+    "agent_input_tokens": 295977,
+    "agent_output_tokens": 10236,
+    "agent_time": 170.8276379108429,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 23
+  }
+]

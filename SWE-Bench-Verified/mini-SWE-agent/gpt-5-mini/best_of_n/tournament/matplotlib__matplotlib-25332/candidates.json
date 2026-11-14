@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/lib/matplotlib/figure.py b/lib/matplotlib/figure.py\nindex b4c38368bf..6fc172bb84 100755\n--- a/lib/matplotlib/figure.py\n+++ b/lib/matplotlib/figure.py\n@@ -3170,6 +3170,10 @@ None}, default: None\n         # add version information to the state\n         state['__mpl_version__'] = mpl.__version__\n \n+        # Do not attempt to pickle _align_label_groups which contains weakrefs\n+        # that are not picklable; recreate them on unpickling.\n+        state.pop('_align_label_groups', None)\n+\n         # check whether the figure manager (if any) is registered with pyplot\n         from matplotlib import _pylab_helpers\n         if self.canvas.manager in _pylab_helpers.Gcf.figs.values():\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 18,
+    "agent_cost": 0.0289466,
+    "agent_calls": 18,
+    "agent_input_tokens": 170356,
+    "agent_output_tokens": 10070,
+    "agent_time": 155.36446332931519,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 18
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/lib/matplotlib/cbook.py b/lib/matplotlib/cbook.py\nindex c9699b2e21..dfb86440e1 100755\n--- a/lib/matplotlib/cbook.py\n+++ b/lib/matplotlib/cbook.py\n@@ -846,6 +846,37 @@ class Grouper:\n         siblings = self._mapping.get(weakref.ref(a), [weakref.ref(a)])\n         return [x() for x in siblings]\n \n+    def __getstate__(self):\n+        \"\"\"\n+        Make Grouper pickleable by serializing the alive referenced objects.\n+        We store the groups as lists of the original objects; on unpickling\n+        we recreate the weakref-based internal mapping.\n+        \"\"\"\n+        # Gather unique groups (lists of alive objects)\n+        self.clean()\n+        unique_groups = {id(group): group for group in self._mapping.values()}\n+        groups = []\n+        for group in unique_groups.values():\n+            alive = [obj() for obj in group if obj() is not None]\n+            if alive:\n+                groups.append(alive)\n+        return {'_groups': groups}\n+\n+    def __setstate__(self, state):\n+        \"\"\"\n+        Restore the Grouper from the serialized groups.\n+        \"\"\"\n+        groups = state.get('_groups', [])\n+        # Rebuild the internal mapping by creating weakrefs for each item\n+        self._mapping = {}\n+        for group in groups:\n+            container = []\n+            for item in group:\n+                ref = weakref.ref(item)\n+                container.append(ref)\n+            for ref in container:\n+                self._mapping[ref] = container\n+\n \n class GrouperView:\n     \"\"\"Immutable view over a `.Grouper`.\"\"\"\ndiff --git a/reproduce_pickling.py b/reproduce_pickling.py\nnew file mode 100644\nindex 0000000000..b595d7d2c2\n--- /dev/null\n+++ b/reproduce_pickling.py\n@@ -0,0 +1,20 @@\n+import matplotlib\n+matplotlib.use('Agg')\n+import matplotlib.pyplot as plt\n+import pickle\n+\n+fig = plt.figure()\n+ax1 = fig.add_subplot(211)\n+ax2 = fig.add_subplot(212)\n+time=[0,1,2,3,4]\n+speed=[40000,4300,4500,4700,4800]\n+acc=[10,11,12,13,14]\n+ax1.plot(time,speed)\n+ax1.set_ylabel('speed')\n+ax2.plot(time,acc)\n+ax2.set_ylabel('acc')\n+\n+fig.align_labels() ##pickling fails before fix\n+\n+data = pickle.dumps(fig)\n+print(\"pickled figure size:\", len(data))\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 13,
+    "agent_cost": 0.011805649999999999,
+    "agent_calls": 13,
+    "agent_input_tokens": 85325,
+    "agent_output_tokens": 3474,
+    "agent_time": 69.8805673122406,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 13
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/lib/matplotlib/cbook.py b/lib/matplotlib/cbook.py\nindex c9699b2e21..9dfe2cc256 100755\n--- a/lib/matplotlib/cbook.py\n+++ b/lib/matplotlib/cbook.py\n@@ -847,6 +847,28 @@ class Grouper:\n         return [x() for x in siblings]\n \n \n+\n+    def __getstate__(self):\n+        \"\"\"Serialize the grouper in a pickle-friendly way.\n+\n+        Weakrefs are not picklable, so we serialize as a list of groups of\n+        the actual objects (strong references). Dead weakrefs are cleaned\n+        prior to serialization.\n+        \"\"\"\n+        self.clean()\n+        unique_groups = {id(group): group for group in self._mapping.values()}\n+        groups = [[x() for x in group] for group in unique_groups.values()]\n+        return {\"groups\": groups}\n+\n+    def __setstate__(self, state):\n+        \"\"\"Reconstruct the internal weakref mapping from the serialized state.\"\"\"\n+        self._mapping = {}\n+        for group in state.get(\"groups\", []):\n+            # Recreate weakrefs for each object in the group.\n+            refs = [weakref.ref(x) for x in group]\n+            for r in refs:\n+                self._mapping[r] = refs\n+\n class GrouperView:\n     \"\"\"Immutable view over a `.Grouper`.\"\"\"\n \n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 10,
+    "agent_cost": 0.0120214,
+    "agent_calls": 10,
+    "agent_input_tokens": 67380,
+    "agent_output_tokens": 3449,
+    "agent_time": 74.81440162658691,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 10
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/lib/matplotlib/cbook.py b/lib/matplotlib/cbook.py\nindex c9699b2e21..51be0c64ce 100755\n--- a/lib/matplotlib/cbook.py\n+++ b/lib/matplotlib/cbook.py\n@@ -788,6 +788,20 @@ class Grouper:\n     def __init__(self, init=()):\n         self._mapping = {weakref.ref(x): [weakref.ref(x)] for x in init}\n \n+    def __getstate__(self):\n+        # When pickling, drop weak references to avoid pickling\n+        # weakref.ReferenceType objects (e.g., references to Axes).\n+        # Alignment groups are ephemeral and can be recomputed after unpickling.\n+        state = self.__dict__.copy()\n+        state['_mapping'] = {}\n+        return state\n+\n+    def __setstate__(self, state):\n+        self.__dict__.update(state)\n+        # Ensure mapping exists and is a dict suitable for runtime use.\n+        if '_mapping' not in self.__dict__ or self._mapping is None:\n+            self._mapping = {}\n+\n     def __contains__(self, item):\n         return weakref.ref(item) in self._mapping\n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 12,
+    "agent_cost": 0.0130431,
+    "agent_calls": 12,
+    "agent_input_tokens": 95990,
+    "agent_output_tokens": 3710,
+    "agent_time": 70.0228009223938,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 12
+  }
+]

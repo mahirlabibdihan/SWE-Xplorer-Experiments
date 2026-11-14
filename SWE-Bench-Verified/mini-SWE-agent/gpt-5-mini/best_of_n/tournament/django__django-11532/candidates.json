@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/core/mail/message.py b/django/core/mail/message.py\nindex e393b4cf5c..9dc0e1f41c 100644\n--- a/django/core/mail/message.py\n+++ b/django/core/mail/message.py\n@@ -257,7 +257,13 @@ class EmailMessage:\n             msg['Date'] = formatdate(localtime=settings.EMAIL_USE_LOCALTIME)\n         if 'message-id' not in header_names:\n             # Use cached DNS_NAME for performance\n-            msg['Message-ID'] = make_msgid(domain=DNS_NAME)\n+            # Use cached DNS_NAME for performance\n+            domain = DNS_NAME.get_fqdn() if hasattr(DNS_NAME, 'get_fqdn') else str(DNS_NAME)\n+            try:\n+                domain.encode('ascii')\n+            except UnicodeEncodeError:\n+                domain = domain.encode('idna').decode('ascii')\n+            msg['Message-ID'] = make_msgid(domain=domain)\n         for name, value in self.extra_headers.items():\n             if name.lower() != 'from':  # From is already handled\n                 msg[name] = value\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 17,
+    "agent_cost": 0.0289751,
+    "agent_calls": 17,
+    "agent_input_tokens": 148702,
+    "agent_output_tokens": 10775,
+    "agent_time": 164.24076342582703,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 17
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/core/mail/utils.py b/django/core/mail/utils.py\nindex d18dfe4667..569041a275 100644\n--- a/django/core/mail/utils.py\n+++ b/django/core/mail/utils.py\n@@ -1,4 +1,4 @@\n-\"\"\"\n+\"\"\" \n Email message and email sending related helper functions.\n \"\"\"\n \n@@ -13,7 +13,19 @@ class CachedDnsName:\n \n     def get_fqdn(self):\n         if not hasattr(self, '_fqdn'):\n-            self._fqdn = socket.getfqdn()\n+            fqdn = socket.getfqdn()\n+            # Ensure the FQDN is ASCII. If it contains non-ASCII characters,\n+            # convert it to IDNA (punycode) so it can be safely used in email\n+            # headers (e.g., Message-ID domain and SMTP local_hostname).\n+            try:\n+                fqdn.encode('ascii')\n+            except UnicodeEncodeError:\n+                try:\n+                    fqdn = fqdn.encode('idna').decode('ascii')\n+                except Exception:\n+                    # If IDNA conversion fails, keep the original value.\n+                    pass\n+            self._fqdn = fqdn\n         return self._fqdn\n \n \n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 14,
+    "agent_cost": 0.025954999999999995,
+    "agent_calls": 14,
+    "agent_input_tokens": 99492,
+    "agent_output_tokens": 10333,
+    "agent_time": 160.83153200149536,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 14
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/core/mail/message.py b/django/core/mail/message.py\nindex e393b4cf5c..b692d26641 100644\n--- a/django/core/mail/message.py\n+++ b/django/core/mail/message.py\n@@ -111,6 +111,23 @@ def sanitize_address(addr, encoding):\n     return str(parsed_address)\n \n \n+def _idna_encode_domain(domain):\n+    \"\"\"Return an ASCII (IDNA/punycode) domain for use in headers.\n+\n+    Convert non-ASCII domain labels to their IDNA (punycode) representation.\n+    If conversion fails, fall back to the original domain string.\n+    \"\"\"\n+    d = force_str(domain)\n+    try:\n+        d.encode('ascii')\n+    except UnicodeEncodeError:\n+        try:\n+            return d.encode('idna').decode('ascii')\n+        except Exception:\n+            return d\n+    return d\n+\n+\n class MIMEMixin:\n     def as_string(self, unixfrom=False, linesep='\\n'):\n         \"\"\"Return the entire formatted message as a string.\n@@ -257,7 +274,7 @@ class EmailMessage:\n             msg['Date'] = formatdate(localtime=settings.EMAIL_USE_LOCALTIME)\n         if 'message-id' not in header_names:\n             # Use cached DNS_NAME for performance\n-            msg['Message-ID'] = make_msgid(domain=DNS_NAME)\n+            msg['Message-ID'] = make_msgid(domain=_idna_encode_domain(DNS_NAME))\n         for name, value in self.extra_headers.items():\n             if name.lower() != 'from':  # From is already handled\n                 msg[name] = value\ndiff --git a/django/core/mail/utils.py b/django/core/mail/utils.py\nindex d18dfe4667..7219e6febe 100644\n--- a/django/core/mail/utils.py\n+++ b/django/core/mail/utils.py\n@@ -13,7 +13,18 @@ class CachedDnsName:\n \n     def get_fqdn(self):\n         if not hasattr(self, '_fqdn'):\n-            self._fqdn = socket.getfqdn()\n+            fqdn = socket.getfqdn()\n+            try:\n+                # Split the FQDN into labels and IDNA-encode each label so that\n+                # non-ASCII hostnames are converted to ASCII-compatible punycode\n+                # (e.g. \"\u4f8b\u3048\" -> \"xn--r8jz45g\").\n+                labels = fqdn.split('.')\n+                ascii_labels = [label.encode('idna').decode('ascii') for label in labels]\n+                self._fqdn = '.'.join(ascii_labels)\n+            except Exception:\n+                # If IDNA conversion fails for any reason, fall back to the\n+                # original FQDN to avoid crashing.\n+                self._fqdn = fqdn\n         return self._fqdn\n \n \n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 13,
+    "agent_cost": 0.028197,
+    "agent_calls": 13,
+    "agent_input_tokens": 142500,
+    "agent_output_tokens": 10398,
+    "agent_time": 150.294282913208,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 13
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/core/mail/message.py b/django/core/mail/message.py\nindex e393b4cf5c..8c291159cc 100644\n--- a/django/core/mail/message.py\n+++ b/django/core/mail/message.py\n@@ -257,7 +257,15 @@ class EmailMessage:\n             msg['Date'] = formatdate(localtime=settings.EMAIL_USE_LOCALTIME)\n         if 'message-id' not in header_names:\n             # Use cached DNS_NAME for performance\n-            msg['Message-ID'] = make_msgid(domain=DNS_NAME)\n+            # Ensure the domain is ASCII (IDNA/punycode) so headers aren't\n+            # broken when the system hostname contains non-ASCII characters.\n+            domain = DNS_NAME\n+            try:\n+                domain = str(domain)\n+                domain.encode('ascii')\n+            except UnicodeEncodeError:\n+                domain = str(domain).encode('idna').decode('ascii')\n+            msg['Message-ID'] = make_msgid(domain=domain)\n         for name, value in self.extra_headers.items():\n             if name.lower() != 'from':  # From is already handled\n                 msg[name] = value\ndiff --git a/django/core/mail/utils.py b/django/core/mail/utils.py\nindex d18dfe4667..ec113040e3 100644\n--- a/django/core/mail/utils.py\n+++ b/django/core/mail/utils.py\n@@ -13,7 +13,13 @@ class CachedDnsName:\n \n     def get_fqdn(self):\n         if not hasattr(self, '_fqdn'):\n-            self._fqdn = socket.getfqdn()\n+            fqdn = socket.getfqdn()\n+            try:\n+                fqdn.encode('ascii')\n+            except UnicodeEncodeError:\n+                # Convert internationalized domain names to ASCII (punycode)\n+                fqdn = fqdn.encode('idna').decode('ascii')\n+            self._fqdn = fqdn\n         return self._fqdn\n \n \n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 14,
+    "agent_cost": 0.024638,
+    "agent_calls": 14,
+    "agent_input_tokens": 131664,
+    "agent_output_tokens": 9109,
+    "agent_time": 139.3252387046814,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 14
+  }
+]

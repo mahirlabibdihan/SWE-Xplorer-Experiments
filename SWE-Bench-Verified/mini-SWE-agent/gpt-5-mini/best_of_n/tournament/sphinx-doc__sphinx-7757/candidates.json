@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/sphinx/pycode/ast.py b/sphinx/pycode/ast.py\nindex 9bafff11c..88f50d321 100644\n--- a/sphinx/pycode/ast.py\n+++ b/sphinx/pycode/ast.py\n@@ -84,7 +84,7 @@ class _UnparseVisitor(ast.NodeVisitor):\n     def _visit_arg_with_default(self, arg: ast.arg, default: Optional[ast.AST]) -> str:\n         \"\"\"Unparse a single argument to a string.\"\"\"\n         name = self.visit(arg)\n-        if default:\n+        if default is not None:\n             if arg.annotation:\n                 name += \" = %s\" % self.visit(default)\n             else:\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 9,
+    "agent_cost": 0.01012555,
+    "agent_calls": 9,
+    "agent_input_tokens": 40251,
+    "agent_output_tokens": 3761,
+    "agent_time": 57.46111750602722,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 9
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/sphinx/util/inspect.py b/sphinx/util/inspect.py\nindex 15f0d66e2..c02ff7465 100644\n--- a/sphinx/util/inspect.py\n+++ b/sphinx/util/inspect.py\n@@ -88,6 +88,8 @@ def getargspec(func: Callable) -> Any:\n \n         if kind is Parameter.POSITIONAL_ONLY:\n             args.append(name)\n+            if param.default is not param.empty:\n+                defaults += (param.default,)  # type: ignore\n         elif kind is Parameter.POSITIONAL_OR_KEYWORD:\n             args.append(name)\n             if param.default is not param.empty:\n@@ -519,19 +521,22 @@ def signature_from_str(signature: str) -> inspect.Signature:\n     # parameters\n     args = definition.args\n     params = []\n+    # prepare defaults for positional parameters (posonly + args)\n+    defaults = list(getattr(args, 'defaults', []))\n+    posonly_count = len(getattr(args, 'posonlyargs', []))\n+    positionals = len(args.args) + posonly_count\n+    for _ in range(len(defaults), positionals):\n+        defaults.insert(0, None)\n \n     if hasattr(args, \"posonlyargs\"):\n-        for arg in args.posonlyargs:  # type: ignore\n+        for i, arg in enumerate(args.posonlyargs):  # type: ignore\n+            default = ast_unparse(defaults[i]) or Parameter.empty\n             annotation = ast_unparse(arg.annotation) or Parameter.empty\n             params.append(Parameter(arg.arg, Parameter.POSITIONAL_ONLY,\n-                                    annotation=annotation))\n+                                    default=default, annotation=annotation))\n \n     for i, arg in enumerate(args.args):\n-        if len(args.args) - i <= len(args.defaults):\n-            default = ast_unparse(args.defaults[-len(args.args) + i])\n-        else:\n-            default = Parameter.empty\n-\n+        default = ast_unparse(defaults[i + posonly_count]) or Parameter.empty\n         annotation = ast_unparse(arg.annotation) or Parameter.empty\n         params.append(Parameter(arg.arg, Parameter.POSITIONAL_OR_KEYWORD,\n                                 default=default, annotation=annotation))\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 16,
+    "agent_cost": 0.027857100000000003,
+    "agent_calls": 16,
+    "agent_input_tokens": 171534,
+    "agent_output_tokens": 8082,
+    "agent_time": 127.86286616325378,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 16
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/sphinx/pycode/ast.py b/sphinx/pycode/ast.py\nindex 9bafff11c..88f50d321 100644\n--- a/sphinx/pycode/ast.py\n+++ b/sphinx/pycode/ast.py\n@@ -84,7 +84,7 @@ class _UnparseVisitor(ast.NodeVisitor):\n     def _visit_arg_with_default(self, arg: ast.arg, default: Optional[ast.AST]) -> str:\n         \"\"\"Unparse a single argument to a string.\"\"\"\n         name = self.visit(arg)\n-        if default:\n+        if default is not None:\n             if arg.annotation:\n                 name += \" = %s\" % self.visit(default)\n             else:\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 7,
+    "agent_cost": 0.00767845,
+    "agent_calls": 7,
+    "agent_input_tokens": 28741,
+    "agent_output_tokens": 2709,
+    "agent_time": 41.737876176834106,
+    "exit_status": "Submitted",
+    "dup_of": "bon_r1",
+    "n_traj_steps": 7
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/sphinx/util/inspect.py b/sphinx/util/inspect.py\nindex 15f0d66e2..6118e122f 100644\n--- a/sphinx/util/inspect.py\n+++ b/sphinx/util/inspect.py\n@@ -74,9 +74,10 @@ def getargspec(func: Callable) -> Any:\n     varargs = None\n     varkw = None\n     kwonlyargs = []\n-    defaults = ()\n     annotations = {}\n-    defaults = ()\n+    # collect positional defaults for POSITIONAL_ONLY and POSITIONAL_OR_KEYWORD\n+    _NO_DEFAULT = object()\n+    pos_defaults = []\n     kwdefaults = {}\n \n     if sig.return_annotation is not sig.empty:\n@@ -88,10 +89,16 @@ def getargspec(func: Callable) -> Any:\n \n         if kind is Parameter.POSITIONAL_ONLY:\n             args.append(name)\n+            if param.default is not param.empty:\n+                pos_defaults.append(param.default)\n+            else:\n+                pos_defaults.append(_NO_DEFAULT)\n         elif kind is Parameter.POSITIONAL_OR_KEYWORD:\n             args.append(name)\n             if param.default is not param.empty:\n-                defaults += (param.default,)  # type: ignore\n+                pos_defaults.append(param.default)\n+            else:\n+                pos_defaults.append(_NO_DEFAULT)\n         elif kind is Parameter.VAR_POSITIONAL:\n             varargs = name\n         elif kind is Parameter.KEYWORD_ONLY:\n@@ -104,14 +111,23 @@ def getargspec(func: Callable) -> Any:\n         if param.annotation is not param.empty:\n             annotations[name] = param.annotation\n \n+    # compute defaults tuple: only trailing positional defaults are included\n+    if pos_defaults:\n+        # find last index that is _NO_DEFAULT from end\n+        i = len(pos_defaults) - 1\n+        while i >= 0 and pos_defaults[i] is not _NO_DEFAULT:\n+            i -= 1\n+        if i == len(pos_defaults) - 1:\n+            defaults = None\n+        else:\n+            defaults = tuple(p for p in pos_defaults[i+1:])\n+    else:\n+        defaults = None\n+\n     if not kwdefaults:\n         # compatibility with 'func.__kwdefaults__'\n         kwdefaults = None\n \n-    if not defaults:\n-        # compatibility with 'func.__defaults__'\n-        defaults = None\n-\n     return inspect.FullArgSpec(args, varargs, varkw, defaults,\n                                kwonlyargs, kwdefaults, annotations)\n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 14,
+    "agent_cost": 0.03409565,
+    "agent_calls": 14,
+    "agent_input_tokens": 149453,
+    "agent_output_tokens": 10275,
+    "agent_time": 131.0061013698578,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 14
+  }
+]

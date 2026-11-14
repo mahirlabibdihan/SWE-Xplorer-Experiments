@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/backends/base/schema.py b/django/db/backends/base/schema.py\nindex 61f88401ab..a5fd4ea645 100755\n--- a/django/db/backends/base/schema.py\n+++ b/django/db/backends/base/schema.py\n@@ -403,6 +403,17 @@ class BaseDatabaseSchemaEditor:\n         meta_constraint_names = {constraint.name for constraint in model._meta.constraints}\n         meta_index_names = {constraint.name for constraint in model._meta.indexes}\n         columns = [model._meta.get_field(field).column for field in fields]\n+        # When looking up constraints for these columns, prefer the specific\n+        # constraint type requested. A unique constraint may appear both as\n+        # an index and as a unique constraint in introspection, which can\n+        # lead to ambiguous matches. If only 'index' or only 'unique' was\n+        # requested, explicitly set the other to False so we don't match\n+        # the same underlying constraint twice.\n+        if constraint_kwargs.get('index') and 'unique' not in constraint_kwargs:\n+            constraint_kwargs = dict(constraint_kwargs, unique=False)\n+        if constraint_kwargs.get('unique') and 'index' not in constraint_kwargs:\n+            constraint_kwargs = dict(constraint_kwargs, index=False)\n+\n         constraint_names = self._constraint_names(\n             model, columns, exclude=meta_constraint_names | meta_index_names,\n             **constraint_kwargs\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 30,
+    "agent_cost": 0.06577775,
+    "agent_calls": 30,
+    "agent_input_tokens": 391335,
+    "agent_output_tokens": 24796,
+    "agent_time": 346.714143037796,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 30
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/backends/base/schema.py b/django/db/backends/base/schema.py\nindex 61f88401ab..c9fe7dffbc 100755\n--- a/django/db/backends/base/schema.py\n+++ b/django/db/backends/base/schema.py\n@@ -403,9 +403,17 @@ class BaseDatabaseSchemaEditor:\n         meta_constraint_names = {constraint.name for constraint in model._meta.constraints}\n         meta_index_names = {constraint.name for constraint in model._meta.indexes}\n         columns = [model._meta.get_field(field).column for field in fields]\n+        # Avoid matching UNIQUE constraints when attempting to delete a plain index.\n+        # Some backends report UNIQUE constraints as also having 'index': True, so\n+        # searching for index=True would return both the unique constraint and\n+        # the index. If the caller asked to delete an index and did not specify\n+        # unique, explicitly require unique=False to disambiguate.\n+        _constraint_kwargs = dict(constraint_kwargs)\n+        if _constraint_kwargs.get('index') and 'unique' not in _constraint_kwargs:\n+            _constraint_kwargs['unique'] = False\n         constraint_names = self._constraint_names(\n             model, columns, exclude=meta_constraint_names | meta_index_names,\n-            **constraint_kwargs\n+            **_constraint_kwargs\n         )\n         if len(constraint_names) != 1:\n             raise ValueError(\"Found wrong number (%s) of constraints for %s(%s)\" % (\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 11,
+    "agent_cost": 0.011744549999999998,
+    "agent_calls": 11,
+    "agent_input_tokens": 70575,
+    "agent_output_tokens": 3588,
+    "agent_time": 68.84090948104858,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 11
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/backends/base/schema.py b/django/db/backends/base/schema.py\nindex 61f88401ab..bba38ebfec 100755\n--- a/django/db/backends/base/schema.py\n+++ b/django/db/backends/base/schema.py\n@@ -399,22 +399,72 @@ class BaseDatabaseSchemaEditor:\n             fields = [model._meta.get_field(field) for field in field_names]\n             self.execute(self._create_index_sql(model, fields, suffix=\"_idx\"))\n \n-    def _delete_composed_index(self, model, fields, constraint_kwargs, sql):\n-        meta_constraint_names = {constraint.name for constraint in model._meta.constraints}\n-        meta_index_names = {constraint.name for constraint in model._meta.indexes}\n-        columns = [model._meta.get_field(field).column for field in fields]\n-        constraint_names = self._constraint_names(\n-            model, columns, exclude=meta_constraint_names | meta_index_names,\n-            **constraint_kwargs\n-        )\n-        if len(constraint_names) != 1:\n+    \n+def _delete_composed_index(self, model, fields, constraint_kwargs, sql):\n+    meta_constraint_names = {constraint.name for constraint in model._meta.constraints}\n+    meta_index_names = {constraint.name for constraint in model._meta.indexes}\n+    columns = [model._meta.get_field(field).column for field in fields]\n+    # Exclude constraints defined in model meta so we only consider DB-created ones.\n+    constraint_names = self._constraint_names(\n+        model, columns, exclude=meta_constraint_names | meta_index_names,\n+        **constraint_kwargs\n+    )\n+    if len(constraint_names) != 1:\n+        # Try to disambiguate using introspection details from the DB.\n+        with self.connection.cursor() as cursor:\n+            constraints = self.connection.introspection.get_constraints(cursor, model._meta.db_table)\n+        exclude = meta_constraint_names | meta_index_names\n+        # Normalize column names using the introspection converter.\n+        converted_columns = [\n+            self.connection.introspection.identifier_converter(name)\n+            for name in columns\n+        ]\n+        matching = []\n+        for name, info in constraints.items():\n+            if name in exclude:\n+                continue\n+            if info.get('columns') != converted_columns:\n+                continue\n+            match = True\n+            for k, v in constraint_kwargs.items():\n+                # Match on the introspection keys (unique/index/etc.)\n+                if info.get(k) != v:\n+                    match = False\n+                    break\n+            if match:\n+                matching.append((name, info))\n+        if len(matching) == 0:\n             raise ValueError(\"Found wrong number (%s) of constraints for %s(%s)\" % (\n                 len(constraint_names),\n                 model._meta.db_table,\n                 \", \".join(columns),\n             ))\n-        self.execute(self._delete_constraint_sql(sql, model, constraint_names[0]))\n-\n+        # If multiple candidates, try to select the most appropriate one.\n+        chosen = None\n+        if len(matching) == 1:\n+            chosen = matching[0][0]\n+        else:\n+            # If we're deleting an index (constraint_kwargs={'index': True}),\n+            # prefer non-unique indexes; if deleting a unique, prefer unique.\n+            if constraint_kwargs.get('index') is True:\n+                for name, info in matching:\n+                    if not info.get('unique'):\n+                        chosen = name\n+                        break\n+            if chosen is None and constraint_kwargs.get('unique') is True:\n+                for name, info in matching:\n+                    if info.get('unique'):\n+                        chosen = name\n+                        break\n+            # As a last resort, if ambiguity remains, raise to avoid data loss.\n+            if chosen is None:\n+                raise ValueError(\"Found wrong number (%s) of constraints for %s(%s)\" % (\n+                    len(constraint_names),\n+                    model._meta.db_table,\n+                    \", \".join(columns),\n+                ))\n+        constraint_names = [chosen]\n+    self.execute(self._delete_constraint_sql(sql, model, constraint_names[0]))\n     def alter_db_table(self, model, old_db_table, new_db_table):\n         \"\"\"Rename the table a model points to.\"\"\"\n         if (old_db_table == new_db_table or\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 17,
+    "agent_cost": 0.0243676,
+    "agent_calls": 17,
+    "agent_input_tokens": 146328,
+    "agent_output_tokens": 8696,
+    "agent_time": 162.36517190933228,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 17
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/db/backends/base/schema.py b/django/db/backends/base/schema.py\nindex 61f88401ab..6a9bf7b887 100755\n--- a/django/db/backends/base/schema.py\n+++ b/django/db/backends/base/schema.py\n@@ -403,10 +403,21 @@ class BaseDatabaseSchemaEditor:\n         meta_constraint_names = {constraint.name for constraint in model._meta.constraints}\n         meta_index_names = {constraint.name for constraint in model._meta.indexes}\n         columns = [model._meta.get_field(field).column for field in fields]\n+        # Avoid matching both unique constraints and plain indexes. If deleting an index\n+        # and unique was not explicitly requested, restrict to non-unique indexes.\n+        kwargs = dict(constraint_kwargs)\n+        if kwargs.get('index') and 'unique' not in kwargs:\n+            kwargs['unique'] = False\n+        # If deleting a unique constraint but index was not specified, restrict to non-index constraints.\n+        if kwargs.get('unique') and 'index' not in kwargs:\n+            kwargs['index'] = False\n         constraint_names = self._constraint_names(\n             model, columns, exclude=meta_constraint_names | meta_index_names,\n-            **constraint_kwargs\n+            **kwargs\n         )\n+        if len(constraint_names) == 0:\n+            # No matching constraint to delete (for example, an index implied by a unique).\n+            return\n         if len(constraint_names) != 1:\n             raise ValueError(\"Found wrong number (%s) of constraints for %s(%s)\" % (\n                 len(constraint_names),\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 10,
+    "agent_cost": 0.0131802,
+    "agent_calls": 10,
+    "agent_input_tokens": 58516,
+    "agent_output_tokens": 4690,
+    "agent_time": 77.84875464439392,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 10
+  }
+]

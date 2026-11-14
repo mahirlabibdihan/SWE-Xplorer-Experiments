@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/models/query.py b/django/db/models/query.py\nindex b48d0df9c0..a4661f3489 100644\n--- a/django/db/models/query.py\n+++ b/django/db/models/query.py\n@@ -211,6 +211,16 @@ class QuerySet:\n     @query.setter\n     def query(self, value):\n         self._query = value\n+        # If the assigned Query has a values_select set, ensure this QuerySet\n+        # yields values dicts instead of model instances.\n+        # This mirrors the behavior of .values() without needing to clone the\n+        # original queryset that produced the Query.\n+        try:\n+            values_select = getattr(self._query, 'values_select', ()))\n+        except Exception:\n+            values_select = ()\n+        if values_select:\n+            self._iterable_class = ValuesIterable\n \n     def as_manager(cls):\n         # Address the circular dependency between `Queryset` and `Manager`.\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 22,
+    "agent_cost": 0.031263400000000004,
+    "agent_calls": 22,
+    "agent_input_tokens": 297324,
+    "agent_output_tokens": 9095,
+    "agent_time": 149.18207454681396,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 22
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/models/query.py b/django/db/models/query.py\nindex b48d0df9c0..8861603c46 100644\n--- a/django/db/models/query.py\n+++ b/django/db/models/query.py\n@@ -211,6 +211,20 @@ class QuerySet:\n     @query.setter\n     def query(self, value):\n         self._query = value\n+        # If a Query built by values()/values_list() is assigned to this\n+        # QuerySet, make sure the iterable class and fields reflect that\n+        # so evaluation yields dicts/tuples instead of model instances.\n+        try:\n+            values_select = getattr(value, 'values_select', ())\n+        except Exception:\n+            values_select = ()\n+        if values_select:\n+            # Default to ValuesIterable for values() queries. It's not\n+            # possible to reliably recover values_list(flat=True/named=True)\n+            # state from the Query alone, so prefer returning dicts.\n+            self._iterable_class = ValuesIterable\n+            # Clear any stored _fields to avoid mismatches.\n+            self._fields = None\n \n     def as_manager(cls):\n         # Address the circular dependency between `Queryset` and `Manager`.\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 17,
+    "agent_cost": 0.041367619999999994,
+    "agent_calls": 17,
+    "agent_input_tokens": 226650,
+    "agent_output_tokens": 9358,
+    "agent_time": 121.61449599266052,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 17
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/models/query.py b/django/db/models/query.py\nindex b48d0df9c0..f7b664ecb7 100644\n--- a/django/db/models/query.py\n+++ b/django/db/models/query.py\n@@ -211,6 +211,34 @@ class QuerySet:\n     @query.setter\n     def query(self, value):\n         self._query = value\n+        # If a Query object that selects values/annotations is assigned (e.g. from pickling),\n+        # make sure the QuerySet iterable and fields reflect that to avoid constructing model\n+        # instances from values rows.\n+        try:\n+            # Detect values() / values_list() style queries by looking at the query's select lists.\n+            values_select = getattr(value, 'values_select', ()) or ()\n+            annotation_select = getattr(value, 'annotation_select', ()) or ()\n+            extra_select = getattr(value, 'extra_select', ()) or ()\n+            if values_select or annotation_select or extra_select:\n+                # If this QuerySet was using the default ModelIterable, switch to ValuesIterable.\n+                # Preserve an existing non-default iterable_class (e.g. values_list named/flat).\n+                if getattr(self, '_iterable_class', None) is None or self._iterable_class.__name__ == 'ModelIterable':\n+                    # avoid referencing ModelIterable/ValuesIterable by name to keep compatibility\n+                    try:\n+                        self._iterable_class = ValuesIterable\n+                    except NameError:\n+                        # If for some reason ValuesIterable isn't defined in the scope, ignore.\n+                        pass\n+                # If _fields wasn't explicitly set on the QuerySet, populate it from the query\n+                # so that named tuples / ordering of values is preserved where possible.\n+                if getattr(self, '_fields', None) is None and values_select:\n+                    try:\n+                        self._fields = tuple(values_select)\n+                    except Exception:\n+                        pass\n+        except Exception:\n+            # Be conservative: never let restoration of a pickled query crash here.\n+            pass\n \n     def as_manager(cls):\n         # Address the circular dependency between `Queryset` and `Manager`.\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 12,
+    "agent_cost": 0.0196478,
+    "agent_calls": 12,
+    "agent_input_tokens": 151140,
+    "agent_output_tokens": 5605,
+    "agent_time": 103.61669683456421,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 12
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/db/models/query.py b/django/db/models/query.py\nindex b48d0df9c0..edaf52beb4 100644\n--- a/django/db/models/query.py\n+++ b/django/db/models/query.py\n@@ -211,7 +211,22 @@ class QuerySet:\n     @query.setter\n     def query(self, value):\n         self._query = value\n-\n+        # Ensure iterable class matches if the query represents a values() or values_list() query.\n+        # When assigning a Query (e.g., unpickling a Query) to a QuerySet, the\n+        # QuerySet._iterable_class may need to be adjusted so iteration yields\n+        # dicts/tuples rather than model instances.\n+        try:\n+            values_select = getattr(value, 'values_select', ())\n+            annotation_select = getattr(value, 'annotation_select', ())\n+            extra_select = getattr(value, 'extra_select', ())\n+        except Exception:\n+            # If the new query object doesn't provide these attributes, do nothing.\n+            return\n+        if values_select or annotation_select or extra_select:\n+            # Default to ValuesIterable for values() queries if this queryset\n+            # was previously a model-instances iterable.\n+            if self._iterable_class is ModelIterable:\n+                self._iterable_class = ValuesIterable\n     def as_manager(cls):\n         # Address the circular dependency between `Queryset` and `Manager`.\n         from django.db.models.manager import Manager\ndiff --git a/test_settings.py b/test_settings.py\nnew file mode 100644\nindex 0000000000..bb81966b09\n--- /dev/null\n+++ b/test_settings.py\n@@ -0,0 +1,4 @@\n+SECRET_KEY = 'x'\n+INSTALLED_APPS = ['django.contrib.contenttypes', 'django.contrib.auth', 'testapp']\n+DATABASES = {'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': 'testdb.sqlite3'}}\n+MIDDLEWARE = []\ndiff --git a/testapp/__init__.py b/testapp/__init__.py\nnew file mode 100644\nindex 0000000000..12e09ec2df\n--- /dev/null\n+++ b/testapp/__init__.py\n@@ -0,0 +1 @@\n+# testapp\n\\ No newline at end of file\ndiff --git a/testapp/apps.py b/testapp/apps.py\nnew file mode 100644\nindex 0000000000..42a0e07ef6\n--- /dev/null\n+++ b/testapp/apps.py\n@@ -0,0 +1,3 @@\n+from django.apps import AppConfig\n+class TestAppConfig(AppConfig):\n+    name = 'testapp'\ndiff --git a/testapp/migrations/0001_initial.py b/testapp/migrations/0001_initial.py\nnew file mode 100644\nindex 0000000000..83ac309250\n--- /dev/null\n+++ b/testapp/migrations/0001_initial.py\n@@ -0,0 +1,23 @@\n+# Generated by Django 3.2 on 2026-11-10 02:56\n+\n+from django.db import migrations, models\n+\n+\n+class Migration(migrations.Migration):\n+\n+    initial = True\n+\n+    dependencies = [\n+    ]\n+\n+    operations = [\n+        migrations.CreateModel(\n+            name='Toy',\n+            fields=[\n+                ('id', models.AutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),\n+                ('name', models.CharField(max_length=16)),\n+                ('material', models.CharField(max_length=16)),\n+                ('price', models.PositiveIntegerField()),\n+            ],\n+        ),\n+    ]\ndiff --git a/testapp/migrations/__init__.py b/testapp/migrations/__init__.py\nnew file mode 100644\nindex 0000000000..e69de29bb2\ndiff --git a/testapp/models.py b/testapp/models.py\nnew file mode 100644\nindex 0000000000..68720ad066\n--- /dev/null\n+++ b/testapp/models.py\n@@ -0,0 +1,5 @@\n+from django.db import models\n+class Toy(models.Model):\n+    name = models.CharField(max_length=16)\n+    material = models.CharField(max_length=16)\n+    price = models.PositiveIntegerField()\ndiff --git a/testdb.sqlite3 b/testdb.sqlite3\nnew file mode 100644\nindex 0000000000..e4e539564d\nBinary files /dev/null and b/testdb.sqlite3 differ\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 17,
+    "agent_cost": 0.0371479,
+    "agent_calls": 17,
+    "agent_input_tokens": 189974,
+    "agent_output_tokens": 14368,
+    "agent_time": 192.91073846817017,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 17
+  }
+]

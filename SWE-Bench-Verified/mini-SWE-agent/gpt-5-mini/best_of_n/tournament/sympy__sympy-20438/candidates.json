@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/sympy/sets/sets.py b/sympy/sets/sets.py\nindex 3c4aa86e36..c1c397a2c3 100644\n--- a/sympy/sets/sets.py\n+++ b/sympy/sets/sets.py\n@@ -801,6 +801,45 @@ def _contains(self, element):\n \n         return fuzzy_and(s._contains(e) for s, e in zip(self.sets, element))\n \n+    def _eval_is_subset(self, other):\n+        \"\"\"Return a fuzzy bool for whether this ProductSet is a subset of other.\n+\n+        For FiniteSet other we can often determine the result by checking\n+        finiteness and membership of each Cartesian-product element.\n+        \"\"\"\n+        # Import locally to avoid circular import issues at module load time\n+        from sympy.core.logic import fuzzy_bool\n+        if isinstance(other, FiniteSet):\n+            # If this product is definitely infinite it cannot be a subset of a finite set\n+            if self.is_finite_set is False:\n+                return False\n+            # If finiteness is unknown, we cannot decide\n+            if self.is_finite_set is None:\n+                return None\n+            # Try to determine sizes of the factor sets\n+            try:\n+                sizes = [len(s) for s in self.sets]\n+            except TypeError:\n+                return None\n+            total = 1\n+            for sz in sizes:\n+                total *= sz\n+            if total > len(other):\n+                return False\n+            # Check each element of the (finite) product for membership in other\n+            from sympy.utilities.iterables import iproduct\n+            from sympy.core.containers import Tuple as SymTuple\n+            for elt in iproduct(*[list(s) for s in self.sets]):\n+                t = SymTuple(*elt)\n+                c = other.contains(t)\n+                if fuzzy_bool(c) is True:\n+                    continue\n+                if fuzzy_bool(c) is False:\n+                    return False\n+                return None\n+            return True\n+        return None\n+\n     def as_relational(self, *symbols):\n         symbols = [_sympify(s) for s in symbols]\n         if len(symbols) != len(self.sets) or not all(\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 14,
+    "agent_cost": 0.022498,
+    "agent_calls": 14,
+    "agent_input_tokens": 178320,
+    "agent_output_tokens": 6239,
+    "agent_time": 104.81604790687561,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 14
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/sympy/sets/sets.py b/sympy/sets/sets.py\nindex 3c4aa86e36..a5e72e0377 100644\n--- a/sympy/sets/sets.py\n+++ b/sympy/sets/sets.py\n@@ -1276,7 +1276,15 @@ def _contains(self, other):\n         return Or(*[s.contains(other) for s in self.args])\n \n     def is_subset(self, other):\n-        return fuzzy_and(s.is_subset(other) for s in self.args)\n+        other = _sympify(other)\n+        # If comparing with another ProductSet, each component must be a\n+        # subset of the corresponding component of the other ProductSet.\n+        if isinstance(other, ProductSet):\n+            if len(self.args) != len(other.args):\n+                return False\n+            return fuzzy_and(a.is_subset(b) for a, b in zip(self.args, other.args))\n+        # For other set types (e.g. FiniteSet of tuples) we can't decide here.\n+        return None\n \n     def as_relational(self, symbol):\n         \"\"\"Rewrite a Union in terms of equalities and logic operators. \"\"\"\n@@ -1592,6 +1600,22 @@ def as_relational(self, symbol):\n \n         return And(A_rel, B_rel)\n \n+    def equals(self, other, failing_expression=False):\n+        \"\"\"Equality test used by relational simplification.\n+\n+        Treat numeric/S.Zero comparisons as checks for the empty set so\n+        that expressions like (A - B).equals(0) do not raise AttributeError.\n+        Return True/False when decidable, otherwise None.\n+        \"\"\"\n+        other = _sympify(other)\n+        # Allow numeric 0 or S.Zero to be interpreted as the empty set\n+        if other is S.Zero or other == 0:\n+            return self == S.EmptySet\n+        if other is S.EmptySet:\n+            return self == S.EmptySet\n+        # For other comparisons we don't attempt to decide here\n+        return None\n+\n     @property\n     def is_iterable(self):\n         if self.args[0].is_iterable:\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 15,
+    "agent_cost": 0.023810699999999997,
+    "agent_calls": 15,
+    "agent_input_tokens": 180734,
+    "agent_output_tokens": 6896,
+    "agent_time": 113.16745018959045,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 15
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/sympy/sets/handlers/issubset.py b/sympy/sets/handlers/issubset.py\nindex fdca06025a..db4d177c0b 100644\n--- a/sympy/sets/handlers/issubset.py\n+++ b/sympy/sets/handlers/issubset.py\n@@ -133,3 +133,35 @@ def is_subset_sets(a, b): # noqa:F811\n @dispatch(Rationals, Range)  # type: ignore # noqa:F811\n def is_subset_sets(a, b): # noqa:F811\n     return False\n+from sympy.sets.sets import ProductSet\n+from sympy.core.containers import Tuple\n+from itertools import product as _it_product\n+\n+@dispatch(ProductSet, FiniteSet)  # type: ignore # noqa:F811\n+def is_subset_sets(a_prod, b_finite): # noqa:F811\n+    \"\"\"\n+    Determine if a ProductSet is a subset of a FiniteSet.\n+\n+    If all factors of the ProductSet are FiniteSet instances (and thus the\n+    Cartesian product is finite) enumerate the tuples and check membership\n+    in the finite set. If any factor is definitely infinite return False,\n+    and if any factor's finiteness is unknown return None.\n+    \"\"\"\n+    # If any factor is definitely infinite then the product cannot be a subset\n+    if any(s.is_finite_set is False for s in a_prod.sets):\n+        return False\n+    # If finiteness of any factor is unknown, we can't decide\n+    if any(s.is_finite_set is None for s in a_prod.sets):\n+        return None\n+    # We need concrete FiniteSet factors to enumerate the product\n+    if not all(isinstance(s, FiniteSet) for s in a_prod.sets):\n+        return None\n+    # Enumerate the Cartesian product and check membership in b_finite\n+    for combo in _it_product(*[s.args for s in a_prod.sets]):\n+        tup = Tuple(*combo)\n+        c = b_finite.contains(tup)\n+        if c is False:\n+            return False\n+        if c is None:\n+            return None\n+    return True\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 14,
+    "agent_cost": 0.0195123,
+    "agent_calls": 14,
+    "agent_input_tokens": 165278,
+    "agent_output_tokens": 5426,
+    "agent_time": 91.61572766304016,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 14
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/sympy/sets/sets.py b/sympy/sets/sets.py\nindex 3c4aa86e36..054e9fa481 100644\n--- a/sympy/sets/sets.py\n+++ b/sympy/sets/sets.py\n@@ -775,6 +775,20 @@ def _flatten(sets):\n                     yield s\n         return ProductSet(*_flatten(self.sets))\n \n+    def _eval_is_subset(self, other):\n+        from sympy.sets.sets import FiniteSet\n+        # Handle ProductSet subset checks against a FiniteSet\n+        if isinstance(other, FiniteSet):\n+            # If any factor is known to be infinite, the product can't be a subset of a finite set\n+            if self.is_finite_set is False:\n+                return False\n+            # Try to iterate over the product; if that's not possible return None\n+            try:\n+                return fuzzy_and(other._contains(e) for e in self)\n+            except TypeError:\n+                return None\n+        return None\n+\n \n \n     def _contains(self, element):\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 18,
+    "agent_cost": 0.025645550000000003,
+    "agent_calls": 18,
+    "agent_input_tokens": 259827,
+    "agent_output_tokens": 6826,
+    "agent_time": 127.62056589126587,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 18
+  }
+]

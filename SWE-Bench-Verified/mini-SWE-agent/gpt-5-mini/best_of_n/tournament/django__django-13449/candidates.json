@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/models/expressions.py b/django/db/models/expressions.py\nindex 90d90119d0..db5c0d7274 100644\n--- a/django/db/models/expressions.py\n+++ b/django/db/models/expressions.py\n@@ -23,7 +23,7 @@ class SQLiteNumericMixin:\n     def as_sqlite(self, compiler, connection, **extra_context):\n         sql, params = self.as_sql(compiler, connection, **extra_context)\n         try:\n-            if self.output_field.get_internal_type() == 'DecimalField':\n+            if self.output_field.get_internal_type() == 'DecimalField' and not extra_context.get('for_window'):\n                 sql = 'CAST(%s AS NUMERIC)' % sql\n         except FieldError:\n             pass\n@@ -1302,7 +1302,7 @@ class Window(Expression):\n         connection.ops.check_expression_support(self)\n         if not connection.features.supports_over_clause:\n             raise NotSupportedError('This backend does not support window expressions.')\n-        expr_sql, params = compiler.compile(self.source_expression)\n+        expr_sql, params = compiler.compile(self.source_expression, for_window=True)\n         window_sql, window_params = [], []\n \n         if self.partition_by is not None:\ndiff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py\nindex 2fedef62fc..2e91314b94 100644\n--- a/django/db/models/sql/compiler.py\n+++ b/django/db/models/sql/compiler.py\n@@ -422,13 +422,13 @@ class SQLCompiler:\n         self.quote_cache[name] = r\n         return r\n \n-    def compile(self, node):\n-        vendor_impl = getattr(node, 'as_' + self.connection.vendor, None)\n-        if vendor_impl:\n-            sql, params = vendor_impl(self, self.connection)\n-        else:\n-            sql, params = node.as_sql(self, self.connection)\n-        return sql, params\n+    def compile(self, node, **extra_context):\n+            vendor_impl = getattr(node, 'as_' + self.connection.vendor, None)\n+            if vendor_impl:\n+                sql, params = vendor_impl(self, self.connection, **extra_context)\n+            else:\n+                sql, params = node.as_sql(self, self.connection, **extra_context)\n+            return sql, params\n \n     def get_combinator_sql(self, combinator, all):\n         features = self.connection.features\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 25,
+    "agent_cost": 0.0492518,
+    "agent_calls": 25,
+    "agent_input_tokens": 444316,
+    "agent_output_tokens": 15512,
+    "agent_time": 214.8443465232849,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 25
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/models/expressions.py b/django/db/models/expressions.py\nindex 90d90119d0..684cabd68e 100644\n--- a/django/db/models/expressions.py\n+++ b/django/db/models/expressions.py\n@@ -1331,6 +1331,50 @@ class Window(Expression):\n             'expression': expr_sql,\n             'window': ''.join(window_sql).strip()\n         }, params\n+    def as_sqlite(self, compiler, connection, template=None):\n+        \"\"\"SQLite specific SQL generation for Window.\n+\n+        Use the generic as_sql() for the source expression to avoid\n+        the SQLiteNumericMixin casting the inner function (e.g. LAG).\n+        \"\"\"\n+        connection.ops.check_expression_support(self)\n+        if not connection.features.supports_over_clause:\n+            from django.db import NotSupportedError\n+            raise NotSupportedError('This backend does not support window expressions.')\n+        # Compile the source expression using its generic as_sql to avoid\n+        # vendor-specific as_sqlite that would cast the inner expression.\n+        expr_sql, params = self.source_expression.as_sql(compiler, connection)\n+        window_sql, window_params = [], []\n+        if self.partition_by is not None:\n+            sql_expr, sql_params = self.partition_by.as_sql(\n+                compiler=compiler, connection=connection,\n+                template='PARTITION BY %(expressions)s',\n+            )\n+            window_sql.extend(sql_expr)\n+            window_params.extend(sql_params)\n+        if self.order_by is not None:\n+            window_sql.append(' ORDER BY ')\n+            order_sql, order_params = compiler.compile(self.order_by)\n+            window_sql.extend(order_sql)\n+            window_params.extend(order_params)\n+        if self.frame:\n+            frame_sql, frame_params = compiler.compile(self.frame)\n+            window_sql.append(' ' + frame_sql)\n+            window_params.extend(frame_params)\n+        params.extend(window_params)\n+        template = template or self.template\n+        sql = template % {\n+            'expression': expr_sql,\n+            'window': ''.join(window_sql).strip()\n+        }\n+        try:\n+            if self.output_field.get_internal_type() == 'DecimalField':\n+                from django.core.exceptions import FieldError\n+                sql = 'CAST(%s AS NUMERIC)' % sql\n+        except Exception:\n+            # If output_field isn't resolved or another issue occurs, ignore.\n+            pass\n+        return sql, params\n \n     def __str__(self):\n         return '{} OVER ({}{}{})'.format(\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 18,
+    "agent_cost": 0.035637140000000005,
+    "agent_calls": 18,
+    "agent_input_tokens": 200170,
+    "agent_output_tokens": 8925,
+    "agent_time": 119.51574420928955,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 18
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/models/expressions.py b/django/db/models/expressions.py\nindex 90d90119d0..320db9ee7d 100644\n--- a/django/db/models/expressions.py\n+++ b/django/db/models/expressions.py\n@@ -24,6 +24,12 @@ class SQLiteNumericMixin:\n         sql, params = self.as_sql(compiler, connection, **extra_context)\n         try:\n             if self.output_field.get_internal_type() == 'DecimalField':\n+                # If this expression contains an OVER(...) clause (a window\n+                # expression), the CAST should wrap the entire window\n+                # expression. In that case, skip casting here and let the\n+                # Window expression handle wrapping the final SQL.\n+                if getattr(self, 'contains_over_clause', False):\n+                    return sql, params\n                 sql = 'CAST(%s AS NUMERIC)' % sql\n         except FieldError:\n             pass\n@@ -1326,11 +1332,18 @@ class Window(Expression):\n \n         params.extend(window_params)\n         template = template or self.template\n-\n-        return template % {\n+        sql = template % {\n             'expression': expr_sql,\n             'window': ''.join(window_sql).strip()\n-        }, params\n+        }\n+        # For SQLite and DecimalField outputs, CAST the whole window\n+        # expression so AS NUMERIC applies to the function OVER(...).\n+        try:\n+            if connection.vendor == 'sqlite' and self.output_field.get_internal_type() == 'DecimalField':\n+                sql = 'CAST(%s AS NUMERIC)' % sql\n+        except FieldError:\n+            pass\n+        return sql, params\n \n     def __str__(self):\n         return '{} OVER ({}{}{})'.format(\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 16,
+    "agent_cost": 0.02569905,
+    "agent_calls": 16,
+    "agent_input_tokens": 155065,
+    "agent_output_tokens": 8356,
+    "agent_time": 106.19129276275635,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 16
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/db/models/expressions.py b/django/db/models/expressions.py\nindex 90d90119d0..9c534f1340 100644\n--- a/django/db/models/expressions.py\n+++ b/django/db/models/expressions.py\n@@ -1327,6 +1327,24 @@ class Window(Expression):\n         params.extend(window_params)\n         template = template or self.template\n \n+        # For SQLite, DecimalField expressions need casting of the entire OVER(...) expression.\n+        try:\n+            if connection.vendor == 'sqlite' and self._resolve_output_field().get_internal_type() == 'DecimalField':\n+                # Remove inner CAST(... AS NUMERIC) applied to the source expression so we can\n+                # cast the whole OVER(...) expression instead.\n+                inner_expr = expr_sql\n+                if inner_expr.startswith('CAST(') and inner_expr.endswith(')') and ' AS NUMERIC' in inner_expr:\n+                    idx = inner_expr.rfind(' AS NUMERIC')\n+                    inner_expr = inner_expr[len('CAST('):idx]\n+                sql = template % {\n+                    'expression': inner_expr,\n+                    'window': ''.join(window_sql).strip()\n+                }\n+                return 'CAST(%s AS NUMERIC)' % sql, params\n+        except Exception:\n+            # If resolving output field or casting fails for any reason, fall back to default behavior.\n+            pass\n+\n         return template % {\n             'expression': expr_sql,\n             'window': ''.join(window_sql).strip()\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 17,
+    "agent_cost": 0.025661649999999998,
+    "agent_calls": 17,
+    "agent_input_tokens": 176397,
+    "agent_output_tokens": 8810,
+    "agent_time": 113.47390723228455,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 17
+  }
+]

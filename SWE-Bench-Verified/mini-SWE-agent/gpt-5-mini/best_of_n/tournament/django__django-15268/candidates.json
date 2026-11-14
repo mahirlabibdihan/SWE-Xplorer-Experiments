@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/migrations/operations/models.py b/django/db/migrations/operations/models.py\nindex c120f5d32d..ae7fb4007a 100644\n--- a/django/db/migrations/operations/models.py\n+++ b/django/db/migrations/operations/models.py\n@@ -469,6 +469,18 @@ class AlterModelTable(ModelOptionOperation):\n \n class AlterTogetherOptionOperation(ModelOptionOperation):\n     option_name = None\n+    def reduce(self, operation, app_label):\n+        # Optimize consecutive AlterUniqueTogether/AlterIndexTogether\n+        # operations on the same model.\n+        # If the later operation is the same kind (same option_name),\n+        # replace this operation with the later one. If it is a different\n+        # AlterTogetherOptionOperation on the same model, allow the\n+        # optimizer to move across it (return True).\n+        if isinstance(operation, AlterTogetherOptionOperation) and self.name_lower == operation.name_lower:\n+            if operation.option_name == self.option_name:\n+                return [operation]\n+            return True\n+        return super().reduce(operation, app_label)\n \n     def __init__(self, name, option_value):\n         if option_value:\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 21,
+    "agent_cost": 0.031277400000000004,
+    "agent_calls": 21,
+    "agent_input_tokens": 270547,
+    "agent_output_tokens": 12862,
+    "agent_time": 240.20864391326904,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 21
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/migrations/operations/models.py b/django/db/migrations/operations/models.py\nindex c120f5d32d..c9e70d76e2 100644\n--- a/django/db/migrations/operations/models.py\n+++ b/django/db/migrations/operations/models.py\n@@ -521,6 +521,35 @@ class AlterTogetherOptionOperation(ModelOptionOperation):\n             )\n         )\n \n+\n+    def reduce(self, operation, app_label):\n+        \"\"\"\n+        Allow collapsing consecutive AlterTogetherOptionOperation operations\n+        (e.g. AlterUniqueTogether/AlterIndexTogether) that operate on the same\n+        model and option into a single operation. If another AlterTogetherOptionOperation\n+        for the same model and option is found later, prefer the later one.\n+        Also allow AlterUniqueTogether and AlterIndexTogether to be optimized\n+        past each other when they target the same model (they are independent).\n+        \"\"\"\n+        # Defer to base behaviour first (handles elidable etc).\n+        base = super().reduce(operation, app_label)\n+        if base is not False:\n+            return base\n+\n+        # If the other operation is the same kind of \"alter together\" (same option)\n+        # and targets the same model, replace the earlier operation with the later one.\n+        if (\n+            isinstance(operation, AlterTogetherOptionOperation) and\n+            operation.name_lower == self.name_lower\n+        ):\n+            if operation.option_name == self.option_name:\n+                return [operation]\n+            # Different option on same model (unique_together vs index_together):\n+            # they don't reference each other, so allow optimization through.\n+            return True\n+\n+        return False\n+\n     def describe(self):\n         return \"Alter %s for %s (%s constraint(s))\" % (self.option_name, self.name, len(self.option_value or ''))\n \n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 20,
+    "agent_cost": 0.0340672,
+    "agent_calls": 20,
+    "agent_input_tokens": 245784,
+    "agent_output_tokens": 11525,
+    "agent_time": 177.25709509849548,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 20
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/migrations/autodetector.py b/django/db/migrations/autodetector.py\nindex bf9c2acd26..99026af347 100644\n--- a/django/db/migrations/autodetector.py\n+++ b/django/db/migrations/autodetector.py\n@@ -1200,11 +1200,36 @@ class MigrationAutodetector:\n         ) in self._get_altered_foo_together_operations(operation.option_name):\n             removal_value = new_value.intersection(old_value)\n             if new_value != removal_value:\n-                self.add_operation(\n-                    app_label,\n-                    operation(name=model_name, **{operation.option_name: new_value}),\n-                    dependencies=dependencies,\n-                )\n+                # Try to coalesce with a previously-generated \"removed\" operation\n+                # for the same app/model/option. If found and its option value\n+                # equals the removal_value we computed (i.e. the interim value),\n+                # update that existing operation to the final new_value and\n+                # merge auto-dependencies instead of adding a second operation.\n+                ops = self.generated_operations.setdefault(app_label, [])\n+                for idx in range(len(ops) - 1, -1, -1):\n+                    prev_op = ops[idx]\n+                    # Match same operation class and target model\n+                    if (\n+                        isinstance(prev_op, operation) and\n+                        getattr(prev_op, 'name', '').lower() == model_name.lower()\n+                    ):\n+                        prev_value = getattr(prev_op, operation.option_name, None)\n+                        # If the previous operation represents the interim (removal) value,\n+                        # replace its option with the final new_value and merge deps.\n+                        if prev_value == removal_value:\n+                            setattr(prev_op, operation.option_name, new_value)\n+                            # Merge auto deps set on the operation\n+                            prev_deps = getattr(prev_op, '_auto_deps', []) or []\n+                            merged = list(dict.fromkeys(prev_deps + (dependencies or [])))\n+                            prev_op._auto_deps = merged\n+                            break\n+                else:\n+                    # No suitable previous operation found, append normally.\n+                    self.add_operation(\n+                        app_label,\n+                        operation(name=model_name, **{operation.option_name: new_value}),\n+                        dependencies=dependencies,\n+                    )\n \n     def generate_altered_unique_together(self):\n         self._generate_altered_foo_together(operations.AlterUniqueTogether)\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 20,
+    "agent_cost": 0.03634129999999999,
+    "agent_calls": 20,
+    "agent_input_tokens": 218810,
+    "agent_output_tokens": 12693,
+    "agent_time": 177.56105947494507,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 20
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/db/migrations/operations/models.py b/django/db/migrations/operations/models.py\nindex c120f5d32d..cd4c4e6d43 100644\n--- a/django/db/migrations/operations/models.py\n+++ b/django/db/migrations/operations/models.py\n@@ -521,6 +521,24 @@ class AlterTogetherOptionOperation(ModelOptionOperation):\n             )\n         )\n \n+    def reduce(self, operation, app_label):\n+        \"\"\"Allow optimization across AlterTogetherOptionOperation subclasses.\n+\n+        If the other operation is another AlterTogetherOptionOperation for the\n+        same model:\n+        - If it's the same subclass (e.g. AlterUniqueTogether), replace this\n+          operation with the other (return [operation]).\n+        - If it's a different AlterTogether subclass (e.g. AlterIndexTogether),\n+          it's safe to optimize across it (return True) so that paired\n+          remove/add operations can be collapsed.\n+        \"\"\"\n+        # Handle other AlterTogetherOptionOperation subclasses specially.\n+        if isinstance(operation, AlterTogetherOptionOperation) and self.name_lower == operation.name_lower:\n+            if isinstance(operation, self.__class__):\n+                return [operation]\n+            return True\n+        return super().reduce(operation, app_label)\n+\n     def describe(self):\n         return \"Alter %s for %s (%s constraint(s))\" % (self.option_name, self.name, len(self.option_value or ''))\n \n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 15,
+    "agent_cost": 0.0262434,
+    "agent_calls": 15,
+    "agent_input_tokens": 154468,
+    "agent_output_tokens": 9034,
+    "agent_time": 124.14759111404419,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 15
+  }
+]

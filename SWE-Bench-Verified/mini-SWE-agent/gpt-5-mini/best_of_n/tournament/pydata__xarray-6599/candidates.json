@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/xarray/core/computation.py b/xarray/core/computation.py\nindex 823cbe02..a4c0921f 100644\n--- a/xarray/core/computation.py\n+++ b/xarray/core/computation.py\n@@ -1905,6 +1905,15 @@ def polyval(\n     coeffs = coeffs.reindex(\n         {degree_dim: np.arange(max_deg + 1)}, fill_value=0, copy=False\n     )\n+    # If coord is a DataArray that has a coordinate variable with the same name,\n+    # use that coordinate for numeric conversion (e.g., timedelta coordinates),\n+    # otherwise use the DataArray itself.\n+    try:\n+        from .dataarray import DataArray\n+    except Exception:\n+        DataArray = None\n+    if DataArray is not None and isinstance(coord, DataArray) and coord.name in coord.coords:\n+        coord = coord.coords[coord.name]\n     coord = _ensure_numeric(coord)  # type: ignore # https://github.com/python/mypy/issues/1533 ?\n \n     # using Horner's method\n@@ -1934,11 +1943,20 @@ def _ensure_numeric(data: T_Xarray) -> T_Xarray:\n \n     def to_floatable(x: DataArray) -> DataArray:\n         if x.dtype.kind in \"mM\":\n+            # Timedelta-like values should be converted to numeric with a zero offset\n+            # and returned in seconds to match historical behavior. Datetime-like\n+            # values are converted relative to the epoch in nanoseconds.\n+            if x.dtype.kind == 'm':\n+                offset = np.timedelta64(0, 'ns')\n+                datetime_unit = \"s\"\n+            else:\n+                offset = np.datetime64(\"1970-01-01\")\n+                datetime_unit = \"ns\"\n             return x.copy(\n                 data=datetime_to_numeric(\n                     x.data,\n-                    offset=np.datetime64(\"1970-01-01\"),\n-                    datetime_unit=\"ns\",\n+                    offset=offset,\n+                    datetime_unit=datetime_unit,\n                 ),\n             )\n         return x\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 26,
+    "agent_cost": 0.04551225,
+    "agent_calls": 26,
+    "agent_input_tokens": 422657,
+    "agent_output_tokens": 14348,
+    "agent_time": 235.23296117782593,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 26
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/xarray/core/computation.py b/xarray/core/computation.py\nindex 823cbe02..2d06c2fe 100644\n--- a/xarray/core/computation.py\n+++ b/xarray/core/computation.py\n@@ -1933,11 +1933,18 @@ def _ensure_numeric(data: T_Xarray) -> T_Xarray:\n     from .dataset import Dataset\n \n     def to_floatable(x: DataArray) -> DataArray:\n-        if x.dtype.kind in \"mM\":\n+        if x.dtype.kind == \"M\":\n             return x.copy(\n                 data=datetime_to_numeric(\n                     x.data,\n-                    offset=np.datetime64(\"1970-01-01\"),\n+                    offset=None,\n+                    datetime_unit=\"ns\",\n+                ),\n+            )\n+        if x.dtype.kind == \"m\":\n+            return x.copy(\n+                data=duck_array_ops.timedelta_to_numeric(\n+                    x.data,\n                     datetime_unit=\"ns\",\n                 ),\n             )\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 27,
+    "agent_cost": 0.045442300000000005,
+    "agent_calls": 27,
+    "agent_input_tokens": 406550,
+    "agent_output_tokens": 14800,
+    "agent_time": 214.04304099082947,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 27
+  },
+  {
+    "run": "bon_r3",
+    "patch": "",
+    "status": "empty",
+    "resolved": false,
+    "steps": 30,
+    "agent_cost": 0.060736700000000005,
+    "agent_calls": 30,
+    "agent_input_tokens": 510142,
+    "agent_output_tokens": 20759,
+    "agent_time": 298.97418189048767,
+    "exit_status": "LimitsExceeded",
+    "dup_of": null,
+    "n_traj_steps": 30
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/xarray/core/computation.py b/xarray/core/computation.py\nindex 823cbe02..082660bf 100644\n--- a/xarray/core/computation.py\n+++ b/xarray/core/computation.py\n@@ -25,7 +25,7 @@ import numpy as np\n from . import dtypes, duck_array_ops, utils\n from .alignment import align, deep_align\n from .common import zeros_like\n-from .duck_array_ops import datetime_to_numeric\n+from .duck_array_ops import datetime_to_numeric, timedelta_to_numeric\n from .indexes import Index, filter_indexes_from_coords\n from .merge import merge_attrs, merge_coordinates_without_align\n from .options import OPTIONS, _get_keep_attrs\n@@ -1905,6 +1905,19 @@ def polyval(\n     coeffs = coeffs.reindex(\n         {degree_dim: np.arange(max_deg + 1)}, fill_value=0, copy=False\n     )\n+    # If coord is a 1-D DataArray, prefer its coordinate variable along its first\n+    # dimension (for example, a timedelta coordinate) so we evaluate the polynomial\n+    # at the coordinate values rather than the DataArray's own values.\n+    try:\n+        from .dataarray import DataArray\n+    except Exception:\n+        DataArray = None  # pragma: no cover - fallback if import fails\n+\n+    if DataArray is not None and isinstance(coord, DataArray) and coord.ndim == 1 and coord.dims:\n+        dim0 = coord.dims[0]\n+        if dim0 in coord.coords:\n+            coord = coord.coords[dim0]\n+\n     coord = _ensure_numeric(coord)  # type: ignore # https://github.com/python/mypy/issues/1533 ?\n \n     # using Horner's method\n@@ -1933,12 +1946,23 @@ def _ensure_numeric(data: T_Xarray) -> T_Xarray:\n     from .dataset import Dataset\n \n     def to_floatable(x: DataArray) -> DataArray:\n-        if x.dtype.kind in \"mM\":\n+        # Handle datetime64 (datetime) and timedelta64 (timedelta) separately.\n+        if x.dtype.kind == 'M':\n+            return x.copy(\n+                data=datetime_to_numeric(\n+                    x.data,\n+                    offset=np.datetime64('1970-01-01'),\n+                    datetime_unit='ns',\n+                ),\n+            )\n+        if x.dtype.kind == 'm':\n+            # For timedelta64 arrays, don't apply a datetime offset; convert\n+            # directly to numeric timedelta units using datetime_to_numeric.\n             return x.copy(\n                 data=datetime_to_numeric(\n                     x.data,\n-                    offset=np.datetime64(\"1970-01-01\"),\n-                    datetime_unit=\"ns\",\n+                    offset=None,\n+                    datetime_unit='ns',\n                 ),\n             )\n         return x\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 25,
+    "agent_cost": 0.068605,
+    "agent_calls": 25,
+    "agent_input_tokens": 415684,
+    "agent_output_tokens": 25470,
+    "agent_time": 349.4291045665741,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 25
+  }
+]

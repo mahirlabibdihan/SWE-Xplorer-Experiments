@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/seaborn/_core/scales.py b/seaborn/_core/scales.py\nindex 55874bf2..d16d7533 100644\n--- a/seaborn/_core/scales.py\n+++ b/seaborn/_core/scales.py\n@@ -378,7 +378,17 @@ class ContinuousBase(Scale):\n             axis.set_view_interval(vmin, vmax)\n             locs = axis.major.locator()\n             locs = locs[(vmin <= locs) & (locs <= vmax)]\n+            formatter = getattr(axis.major, 'formatter', None)\n             labels = axis.major.formatter.format_ticks(locs)\n+            # If the formatter uses an offset (e.g., ScalarFormatter), include\n+            # that offset in the legend labels so large-scale multipliers\n+            # are not lost when displayed only in the axis offset text.\n+            try:\n+                offset = '' if formatter is None else (formatter.get_offset() or '')\n+            except Exception:\n+                offset = ''\n+            if offset:\n+                labels = [f\"{lab} {offset}\" if lab is not None else offset for lab in labels]\n             new._legend = list(locs), list(labels)\n \n         return new\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 11,
+    "agent_cost": 0.013425199999999998,
+    "agent_calls": 11,
+    "agent_input_tokens": 103832,
+    "agent_output_tokens": 3612,
+    "agent_time": 189.71841287612915,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 11
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/seaborn/_core/plot.py b/seaborn/_core/plot.py\nindex 8915616b..77598144 100644\n--- a/seaborn/_core/plot.py\n+++ b/seaborn/_core/plot.py\n@@ -1561,7 +1561,14 @@ class Plotter:\n         for var in legend_vars:\n             var_legend = scales[var]._legend\n             if var_legend is not None:\n-                values, labels = var_legend\n+                                # Support legacy 2-tuple (values, labels) and new 3-tuple\n+                # (values, labels, offset_str) where offset_str is a string to\n+                # append to the legend title when present.\n+                if isinstance(var_legend, tuple) and len(var_legend) == 3:\n+                    values, labels, offset_str = var_legend\n+                else:\n+                    values, labels = var_legend\n+                    offset_str = None\n                 for (_, part_id), part_vars, _ in schema:\n                     if data.ids[var] == part_id:\n                         # Allow multiple plot semantics to represent same data variable\n@@ -1569,6 +1576,9 @@ class Plotter:\n                         break\n                 else:\n                     title = self._resolve_label(p, var, data.names[var])\n+                    if offset_str:\n+                        # Append the formatter offset (e.g. \u00d71e6) to the legend title\n+                        title = f\"{title} ({offset_str})\"\n                     entry = (title, data.ids[var]), [var], (values, labels)\n                     schema.append(entry)\n \n@@ -1612,27 +1622,49 @@ class Plotter:\n         loc = \"center right\" if self._pyplot else \"center left\"\n \n         base_legend = None\n-        for (name, _), (handles, labels) in merged_contents.items():\n-\n-            legend = mpl.legend.Legend(\n-                self._figure,\n-                handles,\n-                labels,\n-                title=name,\n-                loc=loc,\n-                bbox_to_anchor=(.98, .55),\n-            )\n-\n-            if base_legend:\n-                # Matplotlib has no public API for this so it is a bit of a hack.\n-                # Ideally we'd define our own legend class with more flexibility,\n-                # but that is a lot of work!\n+        import matplotlib.lines as mlines\n+        # Ensure legends that include a formatter offset (e.g., '\u00d71e6') are\n+        # created first so their title is preserved when matplotlib boxes\n+        are merged.\n+        items = list(merged_contents.items())\n+        def _priority(item):\n+            (name, _), _ = item\n+            return (0 if (isinstance(name, str) and '\u00d7' in name) else 1)\n+        items.sort(key=_priority)\n+        for (name, _), (handles, labels) in items:\n+\n+            # If this is the first legend, create it with its title as normal.\n+            if base_legend is None:\n+                legend = mpl.legend.Legend(\n+                    self._figure,\n+                    handles,\n+                    labels,\n+                    title=name,\n+                    loc=loc,\n+                    bbox_to_anchor=(.98, .55),\n+                )\n+                base_legend = legend\n+                self._figure.legends.append(legend)\n+            else:\n+                # For subsequent legends, convert the legend title into a normal\n+                # legend entry (so that text like 'var (\u00d71e6)' survives merging).\n+                dummy = mlines.Line2D([], [], linestyle=\"\", alpha=0)\n+                handles2 = [dummy] + handles\n+                labels2 = [name] + labels\n+                # Create this legend without its own title so the title text is\n+                # encoded as a legend label and will be merged into the base box.\n+                legend = mpl.legend.Legend(\n+                    self._figure,\n+                    handles2,\n+                    labels2,\n+                    title=None,\n+                    loc=loc,\n+                    bbox_to_anchor=(.98, .55),\n+                )\n+                # Merge the visual children into the base legend box.\n                 base_legend_box = base_legend.get_children()[0]\n                 this_legend_box = legend.get_children()[0]\n                 base_legend_box.get_children().extend(this_legend_box.get_children())\n-            else:\n-                base_legend = legend\n-                self._figure.legends.append(legend)\n \n     def _finalize_figure(self, p: Plot) -> None:\n \ndiff --git a/seaborn/_core/scales.py b/seaborn/_core/scales.py\nindex 55874bf2..d4f2b69b 100644\n--- a/seaborn/_core/scales.py\n+++ b/seaborn/_core/scales.py\n@@ -378,8 +378,35 @@ class ContinuousBase(Scale):\n             axis.set_view_interval(vmin, vmax)\n             locs = axis.major.locator()\n             locs = locs[(vmin <= locs) & (locs <= vmax)]\n-            labels = axis.major.formatter.format_ticks(locs)\n-            new._legend = list(locs), list(labels)\n+            formatter = axis.major.formatter\n+            labels = formatter.format_ticks(locs)\n+            # If the formatter exposes an offset (e.g., ScalarFormatter),\n+            # include a human-readable multiplier in the legend data so\n+            # the plotting code can append it to the legend title.\n+            offset_str = None\n+            if hasattr(formatter, 'get_offset'):\n+                try:\n+                    off = formatter.get_offset()\n+                except Exception:\n+                    off = None\n+                if off:\n+                    try:\n+                        off_val = float(off)\n+                    except Exception:\n+                        off_val = None\n+                    if off_val is not None:\n+                        # Format numeric offset in a compact scientific style, e.g. \u00d71e6\n+                        offset_str = f'\u00d7{off_val:g}'\n+                    else:\n+                        # If offset is non-numeric (already a string), use it directly\n+                        offset_str = str(off)\n+            if offset_str:\n+                # Append the offset string to each label so the multiplier is\n+                # visible even after matplotlib merges legend boxes.\n+                adj_labels = [f\"{lab} {offset_str}\" for lab in labels]\n+                new._legend = list(locs), adj_labels, offset_str\n+            else:\n+                new._legend = list(locs), list(labels)\n \n         return new\n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 24,
+    "agent_cost": 0.07530735,
+    "agent_calls": 24,
+    "agent_input_tokens": 434599,
+    "agent_output_tokens": 25132,
+    "agent_time": 312.08244729042053,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 24
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/seaborn/utils.py b/seaborn/utils.py\nindex 2407853c..552c2c39 100644\n--- a/seaborn/utils.py\n+++ b/seaborn/utils.py\n@@ -706,7 +706,7 @@ def locator_to_legend_entries(locator, limits, dtype):\n     # formatted_levels = formatter.format_ticks(raw_levels)\n     formatter.set_locs(raw_levels)\n     formatted_levels = [formatter(x) for x in raw_levels]\n-\n+    # Include formatter offset (e.g., 1e6) in legend labels when present.\\n    offset = \\\"\\\"\\n    if hasattr(formatter, \\\"get_offset\\\"):\\n        try:\\n            offset = formatter.get_offset()\\n        except Exception:\\n            offset = \\\"\\\"\\n    if offset and offset not in (\\\"0\\\", \\\"0.0\\\"):\\n        # Normalize any unicode minus sign to ASCII hyphen\\n        offset = str(offset).replace(\"\\u2212\", \"-\")\\n        formatted_levels = [f\\\"{s} \u00d7 {offset}\\\" for s in formatted_levels]\\n\n     return raw_levels, formatted_levels\n \n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 17,
+    "agent_cost": 0.0276571,
+    "agent_calls": 17,
+    "agent_input_tokens": 189318,
+    "agent_output_tokens": 9287,
+    "agent_time": 263.1516914367676,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 17
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/seaborn/_core/plot.py b/seaborn/_core/plot.py\nindex 8915616b..61dae8b2 100644\n--- a/seaborn/_core/plot.py\n+++ b/seaborn/_core/plot.py\n@@ -1561,7 +1561,12 @@ class Plotter:\n         for var in legend_vars:\n             var_legend = scales[var]._legend\n             if var_legend is not None:\n-                values, labels = var_legend\n+                # Support legacy (values, labels) and new (values, labels, offset)\n+                if len(var_legend) == 2:\n+                    values, labels = var_legend\n+                    offset = None\n+                else:\n+                    values, labels, offset = var_legend\n                 for (_, part_id), part_vars, _ in schema:\n                     if data.ids[var] == part_id:\n                         # Allow multiple plot semantics to represent same data variable\n@@ -1569,6 +1574,9 @@ class Plotter:\n                         break\n                 else:\n                     title = self._resolve_label(p, var, data.names[var])\n+                    if offset:\n+                        # Append offset to the legend title for context (e.g., \u00d710^6)\n+                        title = f\"{title} ({offset})\"\n                     entry = (title, data.ids[var]), [var], (values, labels)\n                     schema.append(entry)\n \ndiff --git a/seaborn/_core/scales.py b/seaborn/_core/scales.py\nindex 55874bf2..c6f38f5f 100644\n--- a/seaborn/_core/scales.py\n+++ b/seaborn/_core/scales.py\n@@ -378,8 +378,20 @@ class ContinuousBase(Scale):\n             axis.set_view_interval(vmin, vmax)\n             locs = axis.major.locator()\n             locs = locs[(vmin <= locs) & (locs <= vmax)]\n-            labels = axis.major.formatter.format_ticks(locs)\n-            new._legend = list(locs), list(labels)\n+            fmt = axis.major.formatter\n+            labels = fmt.format_ticks(locs)\n+            # Try to retrieve any formatter offset (e.g., ScalarFormatter offset)\n+            offset = \"\"\n+            get_off = getattr(fmt, \"get_offset\", None)\n+            if callable(get_off):\n+                try:\n+                    offset = get_off()\n+                except Exception:\n+                    offset = \"\"\n+            if offset:\n+                new._legend = list(locs), list(labels), str(offset)\n+            else:\n+                new._legend = list(locs), list(labels)\n \n         return new\n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 11,
+    "agent_cost": 0.01808345,
+    "agent_calls": 11,
+    "agent_input_tokens": 110089,
+    "agent_output_tokens": 5735,
+    "agent_time": 214.53043961524963,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 11
+  }
+]

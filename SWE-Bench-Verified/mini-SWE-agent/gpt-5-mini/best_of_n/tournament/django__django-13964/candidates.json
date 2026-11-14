@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "",
+    "status": "empty",
+    "resolved": false,
+    "steps": 30,
+    "agent_cost": 0.06604325,
+    "agent_calls": 30,
+    "agent_input_tokens": 565669,
+    "agent_output_tokens": 21857,
+    "agent_time": 263.83157539367676,
+    "exit_status": "LimitsExceeded",
+    "dup_of": null,
+    "n_traj_steps": 30
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/models/base.py b/django/db/models/base.py\nindex 2428218696..4601e5d547 100755\n--- a/django/db/models/base.py\n+++ b/django/db/models/base.py\n@@ -933,9 +933,12 @@ class Model(metaclass=ModelBase):\n                         \"%s() prohibited to prevent data loss due to unsaved \"\n                         \"related object '%s'.\" % (operation_name, field.name)\n                     )\n-                elif getattr(self, field.attname) is None:\n-                    # Use pk from related object if it has been saved after\n-                    # an assignment.\n+                # Use pk from related object if it has been saved after\n+                # an assignment. Treat empty string as unset for non-numeric\n+                # primary keys so the FK attribute gets updated when the\n+                # related object's PK was assigned after being attached.\n+                val = getattr(self, field.attname)\n+                if val is None or (isinstance(val, str) and val == ''):\n                     setattr(self, field.attname, obj.pk)\n                 # If the relationship's pk/to_field was changed, clear the\n                 # cached relationship.\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 17,
+    "agent_cost": 0.026412800000000004,
+    "agent_calls": 17,
+    "agent_input_tokens": 177200,
+    "agent_output_tokens": 8754,
+    "agent_time": 174.07247686386108,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 17
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/models/base.py b/django/db/models/base.py\nindex 2428218696..016262a779 100755\n--- a/django/db/models/base.py\n+++ b/django/db/models/base.py\n@@ -933,10 +933,15 @@ class Model(metaclass=ModelBase):\n                         \"%s() prohibited to prevent data loss due to unsaved \"\n                         \"related object '%s'.\" % (operation_name, field.name)\n                     )\n-                elif getattr(self, field.attname) is None:\n-                    # Use pk from related object if it has been saved after\n-                    # an assignment.\n-                    setattr(self, field.attname, obj.pk)\n+                else:\n+                    current_val = getattr(self, field.attname)\n+                    # Treat empty string as unset (e.g., non-auto CharField PKs)\n+                    # so we can pick up the pk from the related object if it was\n+                    # set after assignment.\n+                    if current_val in (None, ''):\n+                        # Use pk from related object if it has been saved after\n+                        # an assignment.\n+                        setattr(self, field.attname, obj.pk)\n                 # If the relationship's pk/to_field was changed, clear the\n                 # cached relationship.\n                 if getattr(obj, field.target_field.attname) != getattr(self, field.attname):\ndiff --git a/django/db/models/fields/related_descriptors.py b/django/db/models/fields/related_descriptors.py\nindex 872a4c98dc..e3ddac15b9 100755\n--- a/django/db/models/fields/related_descriptors.py\n+++ b/django/db/models/fields/related_descriptors.py\n@@ -253,8 +253,11 @@ class ForwardManyToOneDescriptor:\n \n         # Set the values of the related field.\n         else:\n-            for lh_field, rh_field in self.field.related_fields:\n-                setattr(instance, lh_field.attname, getattr(value, rh_field.attname))\n+            # Use RelatedField.get_foreign_related_value to correctly handle primary keys,\n+            # especially non-auto fields, rather than directly accessing the attribute.\n+            foreign_vals = self.field.get_foreign_related_value(value)\n+            for lh_field, val in zip(self.field.local_related_fields, foreign_vals):\n+                setattr(instance, lh_field.attname, val)\n \n         # Set the related instance cache used by __get__ to avoid an SQL query\n         # when accessing the attribute we just set.\ndiff --git a/reproduce_fk_issue.py b/reproduce_fk_issue.py\nnew file mode 100644\nindex 0000000000..04771eec8d\n--- /dev/null\n+++ b/reproduce_fk_issue.py\n@@ -0,0 +1,61 @@\n+import django\n+from django.conf import settings\n+from django.db import models, transaction, connection\n+from django.apps import apps\n+import sys\n+\n+settings.configure(\n+    DEBUG=True,\n+    SECRET_KEY='test',\n+    DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}},\n+    INSTALLED_APPS=['testapp'],\n+)\n+django.setup()\n+\n+from django.db import migrations\n+\n+class Product(models.Model):\n+    sku = models.CharField(primary_key=True, max_length=50)\n+    class Meta:\n+        app_label = 'testapp'\n+\n+class Order(models.Model):\n+    product = models.ForeignKey(Product, on_delete=models.CASCADE)\n+    class Meta:\n+        app_label = 'testapp'\n+\n+apps.register_model('testapp', Product)\n+apps.register_model('testapp', Order)\n+\n+# Create tables\n+with connection.schema_editor() as editor:\n+    editor.create_model(Product)\n+    editor.create_model(Order)\n+\n+# Scenario 1: assign unsaved related instance, set its pk later, save both in transaction\n+try:\n+    with transaction.atomic():\n+        order = Order()\n+        order.product = Product()\n+        order.product.sku = \"foo\"\n+        order.product.save()\n+        order.save()\n+        # Check what was saved in DB\n+        cur = connection.cursor()\n+        cur.execute('SELECT product_id FROM testapp_order')\n+        row = cur.fetchone()\n+        print(\"scenario1_product_id_in_db:\", row[0] if row else None)\n+except Exception as e:\n+    print(\"scenario1_exception:\", type(e).__name__, e)\n+\n+# Scenario 2: assign related instance with pk set before assignment\n+with transaction.atomic():\n+    order2 = Order()\n+    order2.product = Product(sku=\"bar\")\n+    order2.product.save()\n+    order2.save()\n+    cur = connection.cursor()\n+    cur.execute('SELECT product_id FROM testapp_order WHERE rowid=?', (order2.pk,))\n+    row = cur.fetchone()\n+    print(\"scenario2_product_id_in_db:\", row[0] if row else None)\n+\ndiff --git a/testapp/__init__.py b/testapp/__init__.py\nnew file mode 100644\nindex 0000000000..e69de29bb2\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 21,
+    "agent_cost": 0.03766545,
+    "agent_calls": 21,
+    "agent_input_tokens": 298553,
+    "agent_output_tokens": 12416,
+    "agent_time": 168.6098074913025,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 21
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/repro.py b/repro.py\nnew file mode 100644\nindex 0000000000..30a7b05eb7\n--- /dev/null\n+++ b/repro.py\n@@ -0,0 +1,44 @@\n+import django\n+from django.conf import settings\n+from django.db import models, transaction, connection\n+\n+# Minimal settings\n+settings.configure(\n+    SECRET_KEY='test',\n+    DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}},\n+    INSTALLED_APPS=['django.contrib.contenttypes'],\n+)\n+django.setup()\n+\n+class Product(models.Model):\n+    sku = models.CharField(primary_key=True, max_length=50)\n+    class Meta:\n+        app_label = 'test_app'\n+\n+class Order(models.Model):\n+    product = models.ForeignKey(Product, on_delete=models.CASCADE)\n+    class Meta:\n+        app_label = 'test_app'\n+\n+# Create tables\n+with connection.schema_editor() as editor:\n+    editor.create_model(Product)\n+    editor.create_model(Order)\n+\n+# Reproduce the scenario\n+with transaction.atomic():\n+    order = Order()\n+    order.product = Product()\n+    order.product.sku = \"foo\"\n+    order.product.save()\n+    print(\"After saving product: order.product.pk on memory object:\", getattr(order.product, 'pk', None))\n+    # Before saving order, check the raw attname value\n+    print(\"order.product_id before saving order:\", getattr(order, 'product_id', None))\n+    order.save()\n+    print(\"order.product_id after saving order:\", getattr(order, 'product_id', None))\n+\n+# Query checks\n+exists_empty = Order.objects.filter(product_id=\"\").exists()\n+exists_match = Order.objects.filter(product=Product.objects.get(sku=\"foo\")).exists()\n+print(\"Order.objects.filter(product_id='') exists:\", exists_empty)\n+print(\"Order.objects.filter(product=order.product) exists:\", exists_match)\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 20,
+    "agent_cost": 0.04053615,
+    "agent_calls": 20,
+    "agent_input_tokens": 287815,
+    "agent_output_tokens": 13624,
+    "agent_time": 181.96374201774597,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 20
+  }
+]

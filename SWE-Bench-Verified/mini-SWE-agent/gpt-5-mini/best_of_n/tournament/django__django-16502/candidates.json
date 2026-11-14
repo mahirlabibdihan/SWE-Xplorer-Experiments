@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/core/servers/basehttp.py b/django/core/servers/basehttp.py\nindex fef5532e58..a92ae2c7a6 100644\n--- a/django/core/servers/basehttp.py\n+++ b/django/core/servers/basehttp.py\n@@ -147,6 +147,54 @@ class ServerHandler(simple_server.ServerHandler):\n         self.get_stdin().read()\n         super().close()\n \n+    def finish_response(self):\n+        \"\"\"For HEAD requests, send headers but not the body.\n+\n+        Iterate the application's result only to compute a Content-Length if the\n+        application didn't provide one, then send headers and avoid sending any\n+        response body, per RFC 2616 section 4.3.\n+        \"\"\"\n+        # If we don't have an environ (defensive), fall back to default.\n+        method = (self.environ.get(\"REQUEST_METHOD\") if getattr(self, \"environ\", None) else None)\n+        if method and method.upper() == \"HEAD\":\n+            # Consume the iterable to compute the total length without writing.\n+            total = 0\n+            try:\n+                if self.result is not None:\n+                    for data in self.result:\n+                        try:\n+                            total += len(data)\n+                        except Exception:\n+                            # Unknown-sized chunk; ignore for length computation.\n+                            pass\n+            except Exception:\n+                # If iterating the result raises, try to close and fall through.\n+                pass\n+            # Ensure headers dict exists.\n+            if self.headers is None:\n+                self.headers = {}\n+            if \"Content-Length\" not in self.headers:\n+                self.headers[\"Content-Length\"] = str(total)\n+            # Send headers only (no body).\n+            if not self.headers_sent:\n+                self.send_headers()\n+            # Close the result if it supports close().\n+            if hasattr(self.result, \"close\"):\n+                try:\n+                    self.result.close()\n+                except Exception:\n+                    pass\n+            # Reset state similarly to BaseHandler.close()\n+            try:\n+                if hasattr(self.result, 'close'):\n+                    self.result.close()\n+            finally:\n+                self.result = self.headers = self.status = self.environ = None\n+                self.bytes_sent = 0; self.headers_sent = False\n+            return\n+        # Non-HEAD requests: use default behavior.\n+        return super().finish_response()\n+\n \n class WSGIRequestHandler(simple_server.WSGIRequestHandler):\n     protocol_version = \"HTTP/1.1\"\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 14,
+    "agent_cost": 0.02450555,
+    "agent_calls": 14,
+    "agent_input_tokens": 143611,
+    "agent_output_tokens": 8327,
+    "agent_time": 147.25815343856812,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 14
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/core/servers/basehttp.py b/django/core/servers/basehttp.py\nindex fef5532e58..64709baf5a 100644\n--- a/django/core/servers/basehttp.py\n+++ b/django/core/servers/basehttp.py\n@@ -142,6 +142,27 @@ class ServerHandler(simple_server.ServerHandler):\n         # application sent the header.\n         if self.headers.get(\"Connection\") == \"close\":\n             self.request_handler.close_connection = True\n+    def write(self, data):\n+        \"\"\"'write()' callable as specified by PEP 3333.\n+        For HEAD requests, update bytes_sent and send headers but\n+        do not transmit a response body.\"\"\"\n+        # Ensure bytes are tracked correctly for Content-Length, but\n+        # suppress actual body transmission for HEAD requests.\n+        if self.environ.get('REQUEST_METHOD', '') == 'HEAD':\n+            assert type(data) is bytes, \"write() argument must be a bytes instance\"\n+            if not self.status:\n+                raise AssertionError('write() before start_response()')\n+            elif not self.headers_sent:\n+                # Before the first output, record the length and send headers\n+                self.bytes_sent = len(data)\n+                self.send_headers()\n+            else:\n+                self.bytes_sent += len(data)\n+            # Do not call _write/_flush so no body bytes are written.\n+            return\n+        # Fallback to the normal behavior for non-HEAD requests\n+        return super().write(data)\n+\n \n     def close(self):\n         self.get_stdin().read()\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 19,
+    "agent_cost": 0.025867849999999998,
+    "agent_calls": 19,
+    "agent_input_tokens": 156857,
+    "agent_output_tokens": 9282,
+    "agent_time": 139.3810338973999,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 19
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/core/servers/basehttp.py b/django/core/servers/basehttp.py\nindex fef5532e58..631bf18274 100644\n--- a/django/core/servers/basehttp.py\n+++ b/django/core/servers/basehttp.py\n@@ -148,6 +148,34 @@ class ServerHandler(simple_server.ServerHandler):\n         super().close()\n \n \n+    def finish_response(self):\n+        \"\"\"Send any iterable data, then close self and the iterable\n+\n+        For HEAD requests, do not send the response body per RFC 2616.\n+        \"\"\"\n+        try:\n+            if self.environ.get(\"REQUEST_METHOD\", \"\").upper() == \"HEAD\":\n+                # Don't send a body for HEAD. Ensure iterable cleanup and send headers.\n+                try:\n+                    if hasattr(self.result, \"close\"):\n+                        self.result.close()\n+                finally:\n+                    self.finish_content()\n+            else:\n+                # Default behavior: send body (or use sendfile optimization).\n+                if not self.result_is_file() or not self.sendfile():\n+                    for data in self.result:\n+                        self.write(data)\n+                    self.finish_content()\n+        except:\n+            # Call close() on the iterable in case of an exception.\n+            if hasattr(self.result, \"close\"):\n+                self.result.close()\n+            raise\n+        else:\n+            # Only call close() when no exception is raised.\n+            self.close()\n+\n class WSGIRequestHandler(simple_server.WSGIRequestHandler):\n     protocol_version = \"HTTP/1.1\"\n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 12,
+    "agent_cost": 0.016820850000000002,
+    "agent_calls": 12,
+    "agent_input_tokens": 72101,
+    "agent_output_tokens": 6497,
+    "agent_time": 97.57570028305054,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 12
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/core/servers/basehttp.py b/django/core/servers/basehttp.py\nindex fef5532e58..34391a74d7 100644\n--- a/django/core/servers/basehttp.py\n+++ b/django/core/servers/basehttp.py\n@@ -148,6 +148,47 @@ class ServerHandler(simple_server.ServerHandler):\n         super().close()\n \n \n+\n+    def finish_response(self):\n+        \"\"\"\n+        Special-case HEAD requests: consume the application's iterable to\n+        determine the total Content-Length, send the headers (including a\n+        Content-Length if not provided by the application), but do not send\n+        any response body. This makes the development server compliant with\n+        RFC 2616 section 4.3 for HEAD responses.\n+        \"\"\"\n+        try:\n+            method = (self.environ.get(\"REQUEST_METHOD\") or \"\").upper()\n+        except Exception:\n+            method = \"\"\n+        if method == \"HEAD\":\n+            # Iterate the result to compute total length without writing it.\n+            total = 0\n+            try:\n+                # If result is file-wrapper or an iterable, iterate all parts.\n+                for data in self.result:\n+                    # Guard: ensure bytes\n+                    if not isinstance(data, (bytes, bytearray)):\n+                        data = data.encode(\"utf-8\")\n+                    total += len(data)\n+                self.bytes_sent = total\n+                # If application didn't set Content-Length, set it to total.\n+                if self.headers is None:\n+                    self.headers = {}\n+                if \"Content-Length\" not in self.headers:\n+                    self.headers[\"Content-Length\"] = str(total)\n+                # Send headers if not already sent.\n+                if not self.headers_sent:\n+                    self.send_headers()\n+                # Close iterable if it has close()\n+                if hasattr(self.result, \"close\"):\n+                    self.result.close()\n+            finally:\n+                # Ensure state is cleaned up similar to BaseHandler.finish_response\n+                self.close()\n+            return\n+        # Fallback to the normal behavior for other methods.\n+        return super().finish_response()\n class WSGIRequestHandler(simple_server.WSGIRequestHandler):\n     protocol_version = \"HTTP/1.1\"\n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 15,
+    "agent_cost": 0.026458150000000003,
+    "agent_calls": 15,
+    "agent_input_tokens": 168487,
+    "agent_output_tokens": 8901,
+    "agent_time": 138.49612283706665,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 15
+  }
+]

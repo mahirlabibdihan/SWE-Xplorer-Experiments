@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/sphinx/util/docfields.py b/sphinx/util/docfields.py\nindex 3a3367ebe..a1a6ede74 100644\n--- a/sphinx/util/docfields.py\n+++ b/sphinx/util/docfields.py\n@@ -297,13 +297,32 @@ class DocFieldTransformer:\n \n             # also support syntax like ``:param type name:``\n             if typedesc.is_typed:\n+                def _split_type_name(fieldarg_str):\n+                    # split fieldarg into (type, name) by finding the first whitespace\n+                    # that is not nested inside (), [], {}, or <>.\n+                    pairs = {'(':')','[':']','{':'}','<':'>'}\n+                    opening = set(pairs.keys())\n+                    closing = set(pairs.values())\n+                    stack = []\n+                    for i, ch in enumerate(fieldarg_str):\n+                        if ch in opening:\n+                            stack.append(pairs[ch])\n+                        elif ch in closing:\n+                            if stack and ch == stack[-1]:\n+                                stack.pop()\n+                        elif ch.isspace() and not stack:\n+                            j = i + 1\n+                            while j < len(fieldarg_str) and fieldarg_str[j].isspace():\n+                                j += 1\n+                            return fieldarg_str[:i], fieldarg_str[j:]\n+                    raise ValueError\n+\n                 try:\n-                    argtype, argname = fieldarg.split(None, 1)\n+                    argtype, argname = _split_type_name(fieldarg)\n                 except ValueError:\n                     pass\n                 else:\n-                    types.setdefault(typename, {})[argname] = \\\n-                        [nodes.Text(argtype)]\n+                    types.setdefault(typename, {})[argname] = [nodes.Text(argtype)]\n                     fieldarg = argname\n \n             translatable_content = nodes.inline(field_body.rawsource,\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 16,
+    "agent_cost": 0.03222845,
+    "agent_calls": 16,
+    "agent_input_tokens": 220773,
+    "agent_output_tokens": 10852,
+    "agent_time": 142.83382320404053,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 16
+  },
+  {
+    "run": "bon_r2",
+    "patch": "",
+    "status": "empty",
+    "resolved": false,
+    "steps": 17,
+    "agent_cost": 0.0284938,
+    "agent_calls": 17,
+    "agent_input_tokens": 187436,
+    "agent_output_tokens": 9523,
+    "agent_time": 148.87728810310364,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 17
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/sphinx/util/docfields.py b/sphinx/util/docfields.py\nindex 3a3367ebe..20000e861 100644\n--- a/sphinx/util/docfields.py\n+++ b/sphinx/util/docfields.py\n@@ -292,7 +292,17 @@ class DocFieldTransformer:\n                 content = [n for n in content if isinstance(n, nodes.Inline) or\n                            isinstance(n, nodes.Text)]\n                 if content:\n-                    types.setdefault(typename, {})[fieldarg] = content\n+                    # collapse simple inline/text pieces into one Text node so\n+                    # types like \"dict(str, str)\" are treated as a single\n+                    # typename rather than multiple fragments which can be\n+                    # mis-ordered when inserted later.\n+                    if all(isinstance(n, nodes.Text) or\n+                           (isinstance(n, nodes.Inline) and len(n) == 1 and isinstance(n[0], nodes.Text))\n+                           for n in content):\n+                        text = ''.join(n.astext() for n in content)\n+                        types.setdefault(typename, {})[fieldarg] = [nodes.Text(text)]\n+                    else:\n+                        types.setdefault(typename, {})[fieldarg] = content\n                 continue\n \n             # also support syntax like ``:param type name:``\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 9,
+    "agent_cost": 0.012590150000000001,
+    "agent_calls": 9,
+    "agent_input_tokens": 54263,
+    "agent_output_tokens": 4293,
+    "agent_time": 67.38688206672668,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 9
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/sphinx/ext/napoleon/docstring.py b/sphinx/ext/napoleon/docstring.py\nindex d8cb75a5f..4abcbae0a 100644\n--- a/sphinx/ext/napoleon/docstring.py\n+++ b/sphinx/ext/napoleon/docstring.py\n@@ -44,7 +44,7 @@ _enumerated_list_regex = re.compile(\n     r'(?(paren)\\)|\\.)(\\s+\\S|\\s*$)')\n _token_regex = re.compile(\n     r\"(,\\sor\\s|\\sor\\s|\\sof\\s|:\\s|\\sto\\s|,\\sand\\s|\\sand\\s|,\\s\"\n-    r\"|[{]|[}]\"\n+    r\"|[{]|[}]|[(]|[)]\"\n     r'|\"(?:\\\\\"|[^\"])*\"'\n     r\"|'(?:\\\\'|[^'])*')\"\n )\n@@ -264,10 +264,17 @@ class GoogleDocstring:\n         _name, _type, _desc = before, '', after\n \n         if parse_type:\n-            match = _google_typed_arg_regex.match(before)\n-            if match:\n-                _name = match.group(1).strip()\n-                _type = match.group(2)\n+            # handle cases like 'dict(str, str) opc_meta' where the type\n+            # (with parentheses) precedes the parameter name\n+            alt = re.match(r'^\\s*(\\S+\\(.*\\))\\s+(\\S+)\\s*$', before)\n+            if alt:\n+                _type = alt.group(1)\n+                _name = alt.group(2)\n+            else:\n+                match = _google_typed_arg_regex.match(before)\n+                if match:\n+                    _name = match.group(1).strip()\n+                    _type = match.group(2)\n \n         _name = self._escape_args_and_kwargs(_name)\n \n@@ -878,6 +885,7 @@ def _recombine_set_tokens(tokens: List[str]) -> List[str]:\n \n     def takewhile_set(tokens):\n         open_braces = 0\n+        open_parens = 0\n         previous_token = None\n         while True:\n             try:\n@@ -906,10 +914,15 @@ def _recombine_set_tokens(tokens: List[str]) -> List[str]:\n                 open_braces += 1\n             elif token == \"}\":\n                 open_braces -= 1\n+            elif token == \"(\":\n+                open_parens += 1\n+            elif token == \")\":\n+                open_parens -= 1\n \n             yield token\n \n-            if open_braces == 0:\n+            # finish when no open grouping remains\n+            if open_braces == 0 and open_parens == 0:\n                 break\n \n     def combine_set(tokens):\n@@ -919,8 +932,8 @@ def _recombine_set_tokens(tokens: List[str]) -> List[str]:\n             except IndexError:\n                 break\n \n-            if token == \"{\":\n-                tokens.appendleft(\"{\")\n+            if token == \"{\" or token == \"(\":\n+                tokens.appendleft(token)\n                 yield \"\".join(takewhile_set(tokens))\n             else:\n                 yield token\n@@ -1026,6 +1039,21 @@ def _convert_numpy_type_spec(_type: str, location: str = None, translations: dic\n \n     tokens = _tokenize_type_spec(_type)\n     combined_tokens = _recombine_set_tokens(tokens)\n+\n+    # Merge an object token followed by a parenthesized parameter group\n+    # into a single token (e.g., 'dict' + '(str, str)' -> 'dict(str, str)')\n+    merged_tokens = []\n+    i = 0\n+    while i < len(combined_tokens):\n+        tok = combined_tokens[i]\n+        if i + 1 < len(combined_tokens) and combined_tokens[i+1].startswith('(') and re.match(r'^[A-Za-z0-9_.:]+$', tok):\n+            merged_tokens.append(tok + combined_tokens[i+1])\n+            i += 2\n+        else:\n+            merged_tokens.append(tok)\n+            i += 1\n+    combined_tokens = merged_tokens\n+\n     types = [\n         (token, _token_type(token, location))\n         for token in combined_tokens\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 20,
+    "agent_cost": 0.030865649999999998,
+    "agent_calls": 20,
+    "agent_input_tokens": 207957,
+    "agent_output_tokens": 10851,
+    "agent_time": 167.03599452972412,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 20
+  }
+]

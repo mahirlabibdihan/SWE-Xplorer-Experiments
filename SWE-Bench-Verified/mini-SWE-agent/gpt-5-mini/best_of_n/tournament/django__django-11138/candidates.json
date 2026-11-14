@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/backends/mysql/operations.py b/django/db/backends/mysql/operations.py\nindex 50f85e0621..23c66b3be5 100644\n--- a/django/db/backends/mysql/operations.py\n+++ b/django/db/backends/mysql/operations.py\n@@ -69,8 +69,15 @@ class DatabaseOperations(BaseDatabaseOperations):\n             return \"DATE(%s)\" % (field_name)\n \n     def _convert_field_to_tz(self, field_name, tzname):\n-        if settings.USE_TZ:\n-            field_name = \"CONVERT_TZ(%s, 'UTC', '%s')\" % (field_name, tzname)\n+        if settings.USE_TZ and tzname:\n+            # Use the database connection's timezone as the source timezone\n+            source_tz = getattr(self.connection, 'timezone_name', None)\n+            if source_tz is None:\n+                source_tz = 'UTC'\n+            # If source and target timezones are the same, no conversion is needed.\n+            if source_tz == tzname:\n+                return field_name\n+            field_name = \"CONVERT_TZ(%s, '%s', '%s')\" % (field_name, source_tz, tzname)\n         return field_name\n \n     def datetime_cast_date_sql(self, field_name, tzname):\ndiff --git a/django/db/backends/oracle/operations.py b/django/db/backends/oracle/operations.py\nindex c1afb2ed5e..8604b41903 100644\n--- a/django/db/backends/oracle/operations.py\n+++ b/django/db/backends/oracle/operations.py\n@@ -97,11 +97,20 @@ END;\n     def _convert_field_to_tz(self, field_name, tzname):\n         if not settings.USE_TZ:\n             return field_name\n+        if not tzname:\n+            return field_name\n         if not self._tzname_re.match(tzname):\n             raise ValueError(\"Invalid time zone name: %s\" % tzname)\n-        # Convert from UTC to local time, returning TIMESTAMP WITH TIME ZONE\n-        # and cast it back to TIMESTAMP to strip the TIME ZONE details.\n-        return \"CAST((FROM_TZ(%s, '0:00') AT TIME ZONE '%s') AS TIMESTAMP)\" % (field_name, tzname)\n+        # Use the database connection's timezone as the source timezone.\n+        source_tz = getattr(self.connection, 'timezone_name', None)\n+        if source_tz is None:\n+            source_tz = 'UTC'\n+        # If source and target timezones are the same, no conversion is needed.\n+        if source_tz == tzname:\n+            return field_name\n+        # FROM_TZ accepts an offset like '0:00' for UTC; map 'UTC' accordingly.\n+        from_tz = '0:00' if source_tz == 'UTC' else source_tz\n+        return \"CAST((FROM_TZ(%s, '%s') AT TIME ZONE '%s') AS TIMESTAMP)\" % (field_name, from_tz, tzname)\n \n     def datetime_cast_date_sql(self, field_name, tzname):\n         field_name = self._convert_field_to_tz(field_name, tzname)\ndiff --git a/django/db/backends/sqlite3/operations.py b/django/db/backends/sqlite3/operations.py\nindex c4b02e5c60..70a3f9ebf9 100644\n--- a/django/db/backends/sqlite3/operations.py\n+++ b/django/db/backends/sqlite3/operations.py\n@@ -85,7 +85,14 @@ class DatabaseOperations(BaseDatabaseOperations):\n         return \"django_time_trunc('%s', %s)\" % (lookup_type.lower(), field_name)\n \n     def _convert_tzname_to_sql(self, tzname):\n-        return \"'%s'\" % tzname if settings.USE_TZ else 'NULL'\n+        # If time zone support is disabled, or no tzname provided, don't pass a tzname to the SQL function.\n+        if not settings.USE_TZ or not tzname:\n+            return 'NULL'\n+        # If the database connection's timezone equals the target tzname, no conversion is needed.\n+        source_tz = getattr(self.connection, 'timezone_name', None)\n+        if source_tz == tzname:\n+            return 'NULL'\n+        return \"'%s'\" % tzname\n \n     def datetime_cast_date_sql(self, field_name, tzname):\n         return \"django_datetime_cast_date(%s, %s)\" % (\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 28,
+    "agent_cost": 0.052422300000000005,
+    "agent_calls": 28,
+    "agent_input_tokens": 576646,
+    "agent_output_tokens": 14884,
+    "agent_time": 242.5483000278473,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 28
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/backends/mysql/operations.py b/django/db/backends/mysql/operations.py\nindex 50f85e0621..8c8459772c 100644\n--- a/django/db/backends/mysql/operations.py\n+++ b/django/db/backends/mysql/operations.py\n@@ -70,7 +70,14 @@ class DatabaseOperations(BaseDatabaseOperations):\n \n     def _convert_field_to_tz(self, field_name, tzname):\n         if settings.USE_TZ:\n-            field_name = \"CONVERT_TZ(%s, 'UTC', '%s')\" % (field_name, tzname)\n+            # Use the database connection's configured time zone as the source\n+            db_tzname = self.connection.timezone_name\n+            # If the database time zone and the target time zone are the same,\n+            # avoid a database-side CONVERT_TZ call (which also avoids needing\n+            # populated MySQL timezone tables).\n+            if db_tzname == tzname:\n+                return field_name\n+            field_name = \"CONVERT_TZ(%s, '%s', '%s')\" % (field_name, db_tzname, tzname)\n         return field_name\n \n     def datetime_cast_date_sql(self, field_name, tzname):\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 20,
+    "agent_cost": 0.028451849999999997,
+    "agent_calls": 20,
+    "agent_input_tokens": 293921,
+    "agent_output_tokens": 7769,
+    "agent_time": 150.8850064277649,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 20
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/backends/mysql/operations.py b/django/db/backends/mysql/operations.py\nindex 50f85e0621..fda0dcdbb9 100644\n--- a/django/db/backends/mysql/operations.py\n+++ b/django/db/backends/mysql/operations.py\n@@ -70,9 +70,15 @@ class DatabaseOperations(BaseDatabaseOperations):\n \n     def _convert_field_to_tz(self, field_name, tzname):\n         if settings.USE_TZ:\n-            field_name = \"CONVERT_TZ(%s, 'UTC', '%s')\" % (field_name, tzname)\n+            # Use the connection's configured timezone as the source timezone\n+            src_tz = getattr(getattr(self, 'connection', None), 'timezone_name', None)\n+            if src_tz is None:\n+                src_tz = 'UTC'\n+            # If source and target timezones are identical, no conversion is needed\n+            if src_tz == tzname:\n+                return field_name\n+            field_name = \"CONVERT_TZ(%s, '%s', '%s')\" % (field_name, src_tz, tzname)\n         return field_name\n-\n     def datetime_cast_date_sql(self, field_name, tzname):\n         field_name = self._convert_field_to_tz(field_name, tzname)\n         return \"DATE(%s)\" % field_name\ndiff --git a/django/db/backends/oracle/base.py b/django/db/backends/oracle/base.py\nindex b19361b157..346ae85310 100644\n--- a/django/db/backends/oracle/base.py\n+++ b/django/db/backends/oracle/base.py\n@@ -243,7 +243,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):\n         cursor.execute(\n             \"ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS'\"\n             \" NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF'\" +\n-            (\" TIME_ZONE = 'UTC'\" if settings.USE_TZ else '')\n+            (\" TIME_ZONE = '%s'\" % self.timezone_name if settings.USE_TZ else '')\n         )\n         cursor.close()\n         if 'operators' not in self.__dict__:\ndiff --git a/django/db/backends/sqlite3/operations.py b/django/db/backends/sqlite3/operations.py\nindex c4b02e5c60..55d850c2c4 100644\n--- a/django/db/backends/sqlite3/operations.py\n+++ b/django/db/backends/sqlite3/operations.py\n@@ -85,7 +85,16 @@ class DatabaseOperations(BaseDatabaseOperations):\n         return \"django_time_trunc('%s', %s)\" % (lookup_type.lower(), field_name)\n \n     def _convert_tzname_to_sql(self, tzname):\n-        return \"'%s'\" % tzname if settings.USE_TZ else 'NULL'\n+        if not settings.USE_TZ:\n+            return 'NULL'\n+        # If no tzname is provided or it's the same as the connection's\n+        # configured timezone, no conversion is necessary (use NULL).\n+        if tzname is None:\n+            return 'NULL'\n+        conn_tz = getattr(getattr(self, 'connection', None), 'timezone_name', None)\n+        if conn_tz == tzname:\n+            return 'NULL'\n+        return \"'%s'\" % tzname\n \n     def datetime_cast_date_sql(self, field_name, tzname):\n         return \"django_datetime_cast_date(%s, %s)\" % (\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 27,
+    "agent_cost": 0.04951,
+    "agent_calls": 27,
+    "agent_input_tokens": 420752,
+    "agent_output_tokens": 13201,
+    "agent_time": 243.28196907043457,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 27
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/db/backends/mysql/operations.py b/django/db/backends/mysql/operations.py\nindex 50f85e0621..33656211e1 100644\n--- a/django/db/backends/mysql/operations.py\n+++ b/django/db/backends/mysql/operations.py\n@@ -70,7 +70,13 @@ class DatabaseOperations(BaseDatabaseOperations):\n \n     def _convert_field_to_tz(self, field_name, tzname):\n         if settings.USE_TZ:\n-            field_name = \"CONVERT_TZ(%s, 'UTC', '%s')\" % (field_name, tzname)\n+            # Use the connection's configured timezone as the source timezone\n+            # (see BaseDatabaseWrapper.timezone_name). If the source and target\n+            # timezones are identical, avoid calling CONVERT_TZ to prevent\n+            # dependence on MySQL timezone tables.\n+            source_tz = getattr(self.connection, 'timezone_name', None) or 'UTC'\n+            if source_tz != tzname:\n+                field_name = \"CONVERT_TZ(%s, '%s', '%s')\" % (field_name, source_tz, tzname)\n         return field_name\n \n     def datetime_cast_date_sql(self, field_name, tzname):\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 17,
+    "agent_cost": 0.02033175,
+    "agent_calls": 17,
+    "agent_input_tokens": 186743,
+    "agent_output_tokens": 5615,
+    "agent_time": 103.4640760421753,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 17
+  }
+]

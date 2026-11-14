@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/models/fields/json.py b/django/db/models/fields/json.py\nindex fafc1beee8..1af361d551 100644\n--- a/django/db/models/fields/json.py\n+++ b/django/db/models/fields/json.py\n@@ -479,6 +479,49 @@ class KeyTransformGte(KeyTransformNumericLookupMixin, lookups.GreaterThanOrEqual\n     pass\n \n \n+\n+\n+class KeyTransformIn(lookups.In):\n+    lookup_name = 'in'\n+\n+    def batch_process_rhs(self, compiler, connection, rhs=None):\n+        # Use the base implementation to get sql placeholders and params.\n+        sqls, sqls_params = super().batch_process_rhs(compiler, connection, rhs)\n+\n+        # MySQL: compare using JSON_EXTRACT(lhs, '$') for each rhs element.\n+        if connection.vendor == 'mysql':\n+            sqls = [\"JSON_EXTRACT(%s, '$')\" for _ in sqls]\n+            return sqls, sqls_params\n+\n+        # SQLite: use JSON_EXTRACT for non-null values, keep %s for NULL.\n+        if connection.vendor == 'sqlite':\n+            new_sqls = []\n+            for param in sqls_params:\n+                if param == 'null':\n+                    new_sqls.append('%s')\n+                else:\n+                    new_sqls.append(\"JSON_EXTRACT(%s, '$')\")\n+            return new_sqls, sqls_params\n+\n+        # Oracle: embed JSON literal expressions directly because bind variables\n+        # cannot be used for JSON path/value expressions.\n+        if connection.vendor == 'oracle':\n+            funcs = []\n+            for value in sqls_params:\n+                # value is a JSON-serialized string; decode to determine type.\n+                try:\n+                    val = json.loads(value)\n+                except Exception:\n+                    # Fallback to using the raw value representation.\n+                    val = value\n+                function = 'JSON_QUERY' if isinstance(val, (list, dict)) else 'JSON_VALUE'\n+                funcs.append(\"%s('%s', '$.value')\" % (function, json.dumps({'value': val})))\n+            return funcs, []\n+\n+        return sqls, sqls_params\n+\n+KeyTransform.register_lookup(KeyTransformIn)\n+\n KeyTransform.register_lookup(KeyTransformExact)\n KeyTransform.register_lookup(KeyTransformIExact)\n KeyTransform.register_lookup(KeyTransformIsNull)\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 18,
+    "agent_cost": 0.02863645,
+    "agent_calls": 18,
+    "agent_input_tokens": 260709,
+    "agent_output_tokens": 8528,
+    "agent_time": 112.71695637702942,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 18
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/models/fields/json.py b/django/db/models/fields/json.py\nindex fafc1beee8..e3c4fb47db 100644\n--- a/django/db/models/fields/json.py\n+++ b/django/db/models/fields/json.py\n@@ -496,6 +496,41 @@ KeyTransform.register_lookup(KeyTransformGt)\n KeyTransform.register_lookup(KeyTransformGte)\n \n \n+class KeyTransformIn(lookups.FieldGetDbPrepValueIterableMixin, lookups.In):\n+    # KeyTransform-aware implementation of the 'in' lookup. On backends without\n+    # native JSON support or on MySQL/SQLite/Oracle, ensure RHS values are\n+    # prepared similarly to exact lookups so comparisons work as expected for\n+    # JSON key transforms.\n+    def process_rhs(self, compiler, connection):\n+        rhs, rhs_params = super().process_rhs(compiler, connection)\n+        # Oracle: inline JSON_VALUE/JSON_QUERY calls with the literal value.\n+        if connection.vendor == 'oracle':\n+            func = []\n+            for value in rhs_params:\n+                val = json.loads(value)\n+                function = 'JSON_QUERY' if isinstance(val, (list, dict)) else 'JSON_VALUE'\n+                func.append(\"%s('%s', '$.value')\" % (\n+                    function,\n+                    json.dumps({'value': val}),\n+                ))\n+            rhs = rhs % tuple(func)\n+            rhs_params = []\n+        # MySQL: wrap each placeholder with JSON_EXTRACT(..., '$').\n+        elif connection.vendor == 'mysql':\n+            func = [\"JSON_EXTRACT(%s, '$')\"] * len(rhs_params)\n+            rhs = rhs % tuple(func)\n+        # SQLite: wrap non-null values in JSON_EXTRACT(..., '$').\n+        elif connection.vendor == 'sqlite':\n+            func = [\"JSON_EXTRACT(%s, '$')\" if value != 'null' else '%s' for value in rhs_params]\n+            rhs = rhs % tuple(func)\n+        # Databases without native JSON: decode JSON strings to Python values.\n+        elif not connection.features.has_native_json_field:\n+            rhs_params = [json.loads(value) for value in rhs_params]\n+        return rhs, rhs_params\n+\n+# Register the lookup on KeyTransform so 'key__in' works like other key lookups.\n+KeyTransform.register_lookup(KeyTransformIn)\n+\n class KeyTransformFactory:\n \n     def __init__(self, key_name):\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 16,
+    "agent_cost": 0.029785600000000002,
+    "agent_calls": 16,
+    "agent_input_tokens": 227560,
+    "agent_output_tokens": 9315,
+    "agent_time": 154.84533834457397,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 16
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/models/fields/json.py b/django/db/models/fields/json.py\nindex fafc1beee8..ee318ff360 100644\n--- a/django/db/models/fields/json.py\n+++ b/django/db/models/fields/json.py\n@@ -494,6 +494,7 @@ KeyTransform.register_lookup(KeyTransformLt)\n KeyTransform.register_lookup(KeyTransformLte)\n KeyTransform.register_lookup(KeyTransformGt)\n KeyTransform.register_lookup(KeyTransformGte)\n+KeyTransform.register_lookup(lookups.In)\n \n \n class KeyTransformFactory:\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 13,
+    "agent_cost": 0.01876825,
+    "agent_calls": 13,
+    "agent_input_tokens": 135465,
+    "agent_output_tokens": 5699,
+    "agent_time": 95.45566296577454,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 13
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/db/models/fields/json.py b/django/db/models/fields/json.py\nindex fafc1beee8..6212ae0538 100644\n--- a/django/db/models/fields/json.py\n+++ b/django/db/models/fields/json.py\n@@ -479,6 +479,41 @@ class KeyTransformGte(KeyTransformNumericLookupMixin, lookups.GreaterThanOrEqual\n     pass\n \n \n+\n+class KeyTransformIn(lookups.In):\n+    def batch_process_rhs(self, compiler, connection, rhs=None):\n+        # Obtain the default SQL placeholders and params.\n+        sqls, sqls_params = super().batch_process_rhs(compiler, connection, rhs)\n+        # If the LHS is a KeyTransform, adapt the RHS placeholders so that\n+        # JSON values are extracted from the JSON literal parameters on\n+        # databases that require it (MySQL, SQLite, Oracle).\n+        from django.db.models.fields.json import KeyTransform  # local ref\n+        if isinstance(self.lhs, KeyTransform):\n+            if connection.vendor == 'mysql':\n+                # Wrap each bind placeholder with JSON_EXTRACT(%s, '$')\n+                sqls = [\"JSON_EXTRACT(%s, '$')\"] * len(sqls_params)\n+            elif connection.vendor == 'sqlite':\n+                new_sqls = []\n+                for param in sqls_params:\n+                    # SQLite needs JSON_EXTRACT for non-null JSON literals.\n+                    if param != 'null':\n+                        new_sqls.append(\"JSON_EXTRACT(%s, '$')\")\n+                    else:\n+                        new_sqls.append('%s')\n+                sqls = new_sqls\n+            elif connection.vendor == 'oracle':\n+                # Oracle can't bind JSON path expressions; embed function calls\n+                # directly into the SQL using the literal JSON values.\n+                new_sqls = []\n+                for value in sqls_params:\n+                    v = json.loads(value)\n+                    function = 'JSON_QUERY' if isinstance(v, (list, dict)) else 'JSON_VALUE'\n+                    new_sqls.append(\"%s('%s', '$.value')\" % (function, json.dumps({'value': v})))\n+                sqls = new_sqls\n+                sqls_params = []\n+        return sqls, sqls_params\n+\n+KeyTransform.register_lookup(KeyTransformIn)\n KeyTransform.register_lookup(KeyTransformExact)\n KeyTransform.register_lookup(KeyTransformIExact)\n KeyTransform.register_lookup(KeyTransformIsNull)\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 15,
+    "agent_cost": 0.0274035,
+    "agent_calls": 15,
+    "agent_input_tokens": 204286,
+    "agent_output_tokens": 8542,
+    "agent_time": 122.93414902687073,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 15
+  }
+]

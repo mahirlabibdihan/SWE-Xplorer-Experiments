@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/sympy/concrete/summations.py b/sympy/concrete/summations.py\nindex 372487664..ae748a94c 100755\n--- a/sympy/concrete/summations.py\n+++ b/sympy/concrete/summations.py\n@@ -866,6 +866,66 @@ def eval_sum(f, limits):\n                     return None\n                 newargs.append((newexpr, arg.cond))\n             return f.func(*newargs)\n+        # If the piece expressions do not depend on the summation index but the\n+        # conditions do, we can compute the sum by counting how many integer\n+        # values of the index in [a, b] satisfy each condition and multiplying\n+        # by the corresponding piece expression.\n+        if all(not arg.expr.has(i) for arg in f.args):\n+            total = S.Zero\n+            from sympy import Min, Max\n+            def bounds_from_cond(cond):\n+                # return (low, high) bounds for i implied by cond, or (None,None)\n+                low = None\n+                high = None\n+                parts = [cond]\n+                if cond.func.__name__ == 'And':\n+                    parts = list(cond.args)\n+                for rel in parts:\n+                    if not rel.is_Relational:\n+                        return (None, None)\n+                    lhs, rhs = rel.lhs, rel.rhs\n+                    op = rel.rel_op\n+                    if lhs == i:\n+                        if op == '<=':\n+                            high = rhs\n+                        elif op == '<':\n+                            high = rhs - 1\n+                        elif op == '>=':\n+                            low = rhs\n+                        elif op == '>':\n+                            low = rhs + 1\n+                        else:\n+                            return (None, None)\n+                    elif rhs == i:\n+                        if op == '<=':\n+                            low = lhs\n+                        elif op == '<':\n+                            low = lhs + 1\n+                        elif op == '>=':\n+                            high = lhs\n+                        elif op == '>':\n+                            high = lhs - 1\n+                        else:\n+                            return (None, None)\n+                    else:\n+                        return (None, None)\n+                return (low, high)\n+            for expr_piece, cond in f.args:\n+                if cond == True:\n+                    count = b - a + 1\n+                else:\n+                    lo, hi = bounds_from_cond(cond)\n+                    if lo is None and hi is None:\n+                        total = None\n+                        break\n+                    if lo is None:\n+                        lo = a\n+                    if hi is None:\n+                        hi = b\n+                    count = Max(S.Zero, Min(b, hi) - Max(a, lo) + 1)\n+                total = total + expr_piece * count\n+            if total is not None:\n+                return total\n \n     if f.has(KroneckerDelta) and _has_simple_delta(f, limits[0]):\n         return deltasummation(f, limits)\ndiff --git a/sympy/matrices/expressions/matexpr.py b/sympy/matrices/expressions/matexpr.py\nindex b4d759836..1cb0cf4df 100755\n--- a/sympy/matrices/expressions/matexpr.py\n+++ b/sympy/matrices/expressions/matexpr.py\n@@ -476,10 +476,8 @@ def conjugate(self):\n         return self\n \n     def _entry(self, i, j):\n-        if i == j:\n-            return S.One\n-        else:\n-            return S.Zero\n+        from sympy.functions.special.tensor_functions import KroneckerDelta\n+        return KroneckerDelta(i, j)\n \n     def _eval_determinant(self):\n         return S.One\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 22,
+    "agent_cost": 0.047751299999999997,
+    "agent_calls": 22,
+    "agent_input_tokens": 402810,
+    "agent_output_tokens": 15054,
+    "agent_time": 183.94559168815613,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 22
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/sympy/concrete/summations.py b/sympy/concrete/summations.py\nindex 372487664..b715be027 100755\n--- a/sympy/concrete/summations.py\n+++ b/sympy/concrete/summations.py\n@@ -854,6 +854,59 @@ def eval_sum(f, limits):\n         return f*(b - a + 1)\n     if a == b:\n         return f.subs(i, a)\n+    # Handle simple Piecewise indicator functions like\n+    # Piecewise((1, cond), (0, True)) where cond constrains the summation variable.\n+    # In that case the sum is the number of integers within the intersection of\n+    # the summation limits and the condition.\n+    if isinstance(f, Piecewise):\n+        try:\n+            args_pw = f.args\n+            if len(args_pw) == 2:\n+                a0, c0 = args_pw[0].expr, args_pw[0].cond\n+                a1, c1 = args_pw[1].expr, args_pw[1].cond\n+                if ((a0 == S.One and a1 == S.Zero and c1 == True) or\n+                    (a1 == S.One and a0 == S.Zero and c0 == True)):\n+                    # Which branch is the indicator\n+                    indicator_cond = c0 if a0 == S.One else c1\n+                    from sympy import Max, Min\n+                    from sympy.core.relational import Relational, GreaterThan, LessThan, StrictGreaterThan, StrictLessThan\n+                    from sympy.logic.boolalg import And\n+                    lim_var = i\n+                    cond_args = indicator_cond.args if getattr(indicator_cond, 'func', None) is not None and indicator_cond.func is And else (indicator_cond,)\n+                    lower = None\n+                    upper = None\n+                    for cond in cond_args:\n+                        if isinstance(cond, Relational):\n+                            lhs, rhs = cond.lhs, cond.rhs\n+                            # Patterns: i >= L, L <= i, i <= U, U >= i\n+                            if lhs == lim_var:\n+                                if isinstance(cond, GreaterThan):\n+                                    lower = rhs\n+                                elif isinstance(cond, StrictGreaterThan):\n+                                    lower = rhs + 1\n+                                elif isinstance(cond, LessThan):\n+                                    upper = rhs\n+                                elif isinstance(cond, StrictLessThan):\n+                                    upper = rhs - 1\n+                            elif rhs == lim_var:\n+                                if isinstance(cond, GreaterThan):\n+                                    upper = lhs\n+                                elif isinstance(cond, StrictGreaterThan):\n+                                    upper = lhs - 1\n+                                elif isinstance(cond, LessThan):\n+                                    lower = lhs\n+                                elif isinstance(cond, StrictLessThan):\n+                                    lower = lhs + 1\n+                    a_lim, b_lim = a, b\n+                    if lower is not None or upper is not None:\n+                        if lower is None:\n+                            lower = a_lim\n+                        if upper is None:\n+                            upper = b_lim\n+                        count = Max(0, Min(b_lim, upper) - Max(a_lim, lower) + 1)\n+                        return count\n+        except Exception:\n+            pass\n     if isinstance(f, Piecewise):\n         if not any(i in arg.args[1].free_symbols for arg in f.args):\n             # Piecewise conditions do not depend on the dummy summation variable,\ndiff --git a/sympy/matrices/expressions/matexpr.py b/sympy/matrices/expressions/matexpr.py\nindex b4d759836..cd6770d69 100755\n--- a/sympy/matrices/expressions/matexpr.py\n+++ b/sympy/matrices/expressions/matexpr.py\n@@ -476,10 +476,8 @@ def conjugate(self):\n         return self\n \n     def _entry(self, i, j):\n-        if i == j:\n-            return S.One\n-        else:\n-            return S.Zero\n+        from sympy import KroneckerDelta\n+        return KroneckerDelta(i, j)\n \n     def _eval_determinant(self):\n         return S.One\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 21,
+    "agent_cost": 0.05525164999999999,
+    "agent_calls": 21,
+    "agent_input_tokens": 287965,
+    "agent_output_tokens": 20603,
+    "agent_time": 272.2862823009491,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 21
+  },
+  {
+    "run": "bon_r3",
+    "patch": "",
+    "status": "empty",
+    "resolved": false,
+    "steps": 30,
+    "agent_cost": 0.045966400000000004,
+    "agent_calls": 30,
+    "agent_input_tokens": 496040,
+    "agent_output_tokens": 12919,
+    "agent_time": 219.9806044101715,
+    "exit_status": "LimitsExceeded",
+    "dup_of": null,
+    "n_traj_steps": 30
+  },
+  {
+    "run": "bon_r4",
+    "patch": "",
+    "status": "empty",
+    "resolved": false,
+    "steps": 30,
+    "agent_cost": 0.08824725000000003,
+    "agent_calls": 30,
+    "agent_input_tokens": 722845,
+    "agent_output_tokens": 26200,
+    "agent_time": 286.4280958175659,
+    "exit_status": "LimitsExceeded",
+    "dup_of": null,
+    "n_traj_steps": 30
+  }
+]

@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/repro.py b/repro.py\nnew file mode 100644\nindex 000000000..c25c24fd1\n--- /dev/null\n+++ b/repro.py\n@@ -0,0 +1,33 @@\n+import sys, itertools\n+sys.path.insert(0, 'src')\n+from _pytest.mark.structures import get_unpacked_marks\n+import pytest\n+\n+class BaseMeta(type):\n+    @property\n+    def pytestmark(self):\n+        return (\n+            getattr(self, \"_pytestmark\", []) +\n+            list(itertools.chain.from_iterable(getattr(x, \"_pytestmark\", []) for x in self.__mro__))\n+        )\n+    @pytestmark.setter\n+    def pytestmark(self, value):\n+        self._pytestmark = value\n+\n+class Base(object):\n+    __metaclass__ = BaseMeta\n+\n+@pytest.mark.foo\n+class Foo(Base):\n+    pass\n+\n+@pytest.mark.bar\n+class Bar(Base):\n+    pass\n+\n+class TestDings(Foo, Bar):\n+    def test_dings(self):\n+        pass\n+\n+marks = list(get_unpacked_marks(TestDings))\n+print([m.name for m in marks])\ndiff --git a/src/_pytest/mark/structures.py b/src/_pytest/mark/structures.py\nindex 800a25c92..1c63bf621 100644\n--- a/src/_pytest/mark/structures.py\n+++ b/src/_pytest/mark/structures.py\n@@ -356,13 +356,36 @@ class MarkDecorator:\n \n \n def get_unpacked_marks(obj: object) -> Iterable[Mark]:\n-    \"\"\"Obtain the unpacked marks that are stored on an object.\"\"\"\n+    \"\"\"Obtain the unpacked marks that are stored on an object.\n+\n+    For classes, collect marks from the class MRO by reading the attribute\n+    directly from each class __dict__ (or the private _pytestmark), merging\n+    them and deduplicating by mark name according to MRO (nearest wins).\n+    For non-class objects the original getattr-based behavior is preserved.\n+    \"\"\"\n+    import inspect as _inspect\n+\n+    if _inspect.isclass(obj):\n+        merged = []\n+        seen = set()\n+        for cls in obj.__mro__:\n+            # Prefer marks set directly on the class; fall back to _pytestmark if present.\n+            raw = cls.__dict__.get(\"pytestmark\", cls.__dict__.get(\"_pytestmark\", []))\n+            if not raw:\n+                continue\n+            if not isinstance(raw, list):\n+                raw = [raw]\n+            for mark in normalize_mark_list(raw):\n+                if mark.name in seen:\n+                    continue\n+                seen.add(mark.name)\n+                merged.append(mark)\n+        return merged\n+\n     mark_list = getattr(obj, \"pytestmark\", [])\n     if not isinstance(mark_list, list):\n         mark_list = [mark_list]\n     return normalize_mark_list(mark_list)\n-\n-\n def normalize_mark_list(\n     mark_list: Iterable[Union[Mark, MarkDecorator]]\n ) -> Iterable[Mark]:\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 10,
+    "agent_cost": 0.014694350000000002,
+    "agent_calls": 10,
+    "agent_input_tokens": 76931,
+    "agent_output_tokens": 5046,
+    "agent_time": 85.94725584983826,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 10
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/src/_pytest/mark/structures.py b/src/_pytest/mark/structures.py\nindex 800a25c92..c24621cfe 100644\n--- a/src/_pytest/mark/structures.py\n+++ b/src/_pytest/mark/structures.py\n@@ -356,7 +356,24 @@ class MarkDecorator:\n \n \n def get_unpacked_marks(obj: object) -> Iterable[Mark]:\n-    \"\"\"Obtain the unpacked marks that are stored on an object.\"\"\"\n+    \"\"\"Obtain the unpacked marks that are stored on an object.\n+\n+    For classes, collect marks along the MRO and deduplicate by mark name,\n+    keeping the first occurrence according to MRO.\n+    \"\"\"\n+    if inspect.isclass(obj):\n+        seen = set()\n+        result = []\n+        for cls in obj.__mro__:\n+            # Use vars(cls).get to avoid attribute lookup which follows MRO\n+            mark_list = vars(cls).get(\"pytestmark\", [])\n+            if not isinstance(mark_list, list):\n+                mark_list = [mark_list]\n+            for mark in normalize_mark_list(mark_list):\n+                if mark.name not in seen:\n+                    seen.add(mark.name)\n+                    result.append(mark)\n+        return result\n     mark_list = getattr(obj, \"pytestmark\", [])\n     if not isinstance(mark_list, list):\n         mark_list = [mark_list]\n",
+    "status": "ok",
+    "resolved": null,
+    "steps": 14,
+    "agent_cost": 0.01852635,
+    "agent_calls": 14,
+    "agent_input_tokens": 141315,
+    "agent_output_tokens": 5682,
+    "agent_time": 105.46685218811035,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 14
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/src/_pytest/config/__init__.py b/src/_pytest/config/__init__.py\nindex 25f156f8b..76d381b50 100644\n--- a/src/_pytest/config/__init__.py\n+++ b/src/_pytest/config/__init__.py\n@@ -351,7 +351,28 @@ def _get_legacy_hook_marks(\n     if TYPE_CHECKING:\n         # abuse typeguard from importlib to avoid massive method type union thats lacking a alias\n         assert inspect.isroutine(method)\n-    known_marks: set[str] = {m.name for m in getattr(method, \"pytestmark\", [])}\n+    # Collect pytest marks; for classes, consider the MRO so marks from base classes\n+    # are included. Unwrap MarkDecorator-like objects via a \"mark\" attribute when present\n+    # and deduplicate by mark name while preserving MRO order.\n+    if inspect.isclass(method):\n+        seen = set()\n+        names = []\n+        for cls in method.__mro__:\n+            mark_list = getattr(cls, \"pytestmark\", [])\n+            if not isinstance(mark_list, list):\n+                mark_list = [mark_list]\n+            for m in mark_list:\n+                mobj = getattr(m, \"mark\", m)\n+                mname = getattr(mobj, \"name\", None)\n+                if mname and mname not in seen:\n+                    seen.add(mname)\n+                    names.append(mname)\n+        known_marks: set[str] = set(names)\n+    else:\n+        ml = getattr(method, \"pytestmark\", [])\n+        if not isinstance(ml, list):\n+            ml = [ml]\n+        known_marks: set[str] = {getattr(getattr(m, \"mark\", m), \"name\") for m in ml if getattr(getattr(m, \"mark\", m), \"name\") is not None}\n     must_warn: list[str] = []\n     opts: dict[str, bool] = {}\n     for opt_name in opt_names:\ndiff --git a/src/_pytest/mark/structures.py b/src/_pytest/mark/structures.py\nindex 800a25c92..a499cad8c 100644\n--- a/src/_pytest/mark/structures.py\n+++ b/src/_pytest/mark/structures.py\n@@ -356,7 +356,25 @@ class MarkDecorator:\n \n \n def get_unpacked_marks(obj: object) -> Iterable[Mark]:\n-    \"\"\"Obtain the unpacked marks that are stored on an object.\"\"\"\n+    \"\"\"Obtain the unpacked marks that are stored on an object.\n+\n+    For classes, collect marks from the MRO and deduplicate by mark name\n+    while preserving MRO order. For non-class objects, behave like before.\n+    \"\"\"\n+    # If obj is a class, traverse its MRO and gather pytestmark from each class.\n+    if inspect.isclass(obj):\n+        collected = []\n+        seen = set()\n+        for cls in obj.__mro__:\n+            mark_list = getattr(cls, \"pytestmark\", [])\n+            if not isinstance(mark_list, list):\n+                mark_list = [mark_list]\n+            for mark in normalize_mark_list(mark_list):\n+                if mark.name not in seen:\n+                    seen.add(mark.name)\n+                    collected.append(mark)\n+        return collected\n+    # Non-class objects: preserve previous behavior.\n     mark_list = getattr(obj, \"pytestmark\", [])\n     if not isinstance(mark_list, list):\n         mark_list = [mark_list]\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 14,
+    "agent_cost": 0.019028750000000004,
+    "agent_calls": 14,
+    "agent_input_tokens": 111747,
+    "agent_output_tokens": 6778,
+    "agent_time": 110.5736882686615,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 14
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/src/_pytest/mark/structures.py b/src/_pytest/mark/structures.py\nindex 800a25c92..cf06bcad0 100644\n--- a/src/_pytest/mark/structures.py\n+++ b/src/_pytest/mark/structures.py\n@@ -356,13 +356,31 @@ class MarkDecorator:\n \n \n def get_unpacked_marks(obj: object) -> Iterable[Mark]:\n-    \"\"\"Obtain the unpacked marks that are stored on an object.\"\"\"\n+    \"\"\"Obtain the unpacked marks that are stored on an object.\n+\n+    For classes, collect pytestmark values from the class and its bases\n+    by inspecting each class's __dict__ in MRO order. This ensures markers\n+    from multiple base classes are merged instead of being shadowed by the\n+    attribute lookup semantics.\n+    \"\"\"\n+    # For classes: inspect the __dict__ of each class in the MRO to gather\n+    # markers defined on each class (avoiding inherited pytestmark attributes).\n+    if inspect.isclass(obj):\n+        seen = set()\n+        for cls in obj.__mro__:\n+            if \"pytestmark\" in cls.__dict__:\n+                mark_list = cls.__dict__[\"pytestmark\"]\n+                if not isinstance(mark_list, list):\n+                    mark_list = [mark_list]\n+                for mark in normalize_mark_list(mark_list):\n+                    if mark.name not in seen:\n+                        seen.add(mark.name)\n+                        yield mark\n+        return\n     mark_list = getattr(obj, \"pytestmark\", [])\n     if not isinstance(mark_list, list):\n         mark_list = [mark_list]\n-    return normalize_mark_list(mark_list)\n-\n-\n+    yield from normalize_mark_list(mark_list)\n def normalize_mark_list(\n     mark_list: Iterable[Union[Mark, MarkDecorator]]\n ) -> Iterable[Mark]:\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 15,
+    "agent_cost": 0.030315649999999996,
+    "agent_calls": 15,
+    "agent_input_tokens": 177997,
+    "agent_output_tokens": 9281,
+    "agent_time": 137.17290949821472,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 15
+  }
+]

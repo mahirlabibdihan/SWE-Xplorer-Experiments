@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/sympy/printing/latex.py b/sympy/printing/latex.py\nindex 8253b2f68..08e7729ea 100644\n--- a/sympy/printing/latex.py\n+++ b/sympy/printing/latex.py\n@@ -1478,8 +1478,19 @@ def _print_Adjoint(self, expr):\n \n     def _print_MatAdd(self, expr):\n         terms = list(expr.args)\n-        tex = \" + \".join(map(self._print, terms))\n-        return tex\n+        parts = [self._print(t) for t in terms]\n+        if not parts:\n+            return ''\n+        s = parts[0]\n+        if s.startswith('-'):\n+            s = '-' + s[1:].lstrip()\n+        out = [s]\n+        for p in parts[1:]:\n+            if p.startswith('-'):\n+                out.append(' - ' + p[1:].lstrip())\n+            else:\n+                out.append(' + ' + p)\n+        return ''.join(out)\n \n     def _print_MatMul(self, expr):\n         from sympy import Add, MatAdd, HadamardProduct\n@@ -1488,7 +1499,21 @@ def parens(x):\n             if isinstance(x, (Add, MatAdd, HadamardProduct)):\n                 return r\"\\left(%s\\right)\" % self._print(x)\n             return self._print(x)\n-        return ' '.join(map(parens, expr.args))\n+        try:\n+            coeff, mats = expr.as_coeff_matrices()\n+        except Exception:\n+            return ' '.join(map(parens, expr.args))\n+\n+        parts = [parens(m) for m in mats]\n+        if coeff == 1:\n+            return ' '.join(parts)\n+        if coeff == -1:\n+            if parts:\n+                return '-' + ' '.join(parts)\n+            else:\n+                return r'-1'\n+        # other coefficients: print coefficient then matrices\n+        return self._print(coeff) + ' ' + ' '.join(parts)\n \n     def _print_Mod(self, expr, exp=None):\n         if exp is not None:\ndiff --git a/sympy/printing/pretty/pretty.py b/sympy/printing/pretty/pretty.py\nindex db24f4c61..b2ad1d80e 100644\n--- a/sympy/printing/pretty/pretty.py\n+++ b/sympy/printing/pretty/pretty.py\n@@ -819,19 +819,69 @@ def _print_BlockMatrix(self, B):\n         return self._print(B.blocks)\n \n     def _print_MatAdd(self, expr):\n-        return self._print_seq(expr.args, None, None, ' + ')\n+        parts = [self._print(arg) for arg in expr.args]\n+        strs = []\n+        for p in parts:\n+            if isinstance(p, prettyForm):\n+                s = '\\n'.join(p.picture)\n+            else:\n+                s = str(p)\n+            strs.append(s)\n+        if not strs:\n+            return prettyForm('')\n+        s0 = strs[0]\n+        if s0.startswith('-'):\n+            s0 = '-' + s0[1:].lstrip()\n+        out = [s0]\n+        for s in strs[1:]:\n+            if s.startswith('-'):\n+                out.append(' - ' + s[1:].lstrip())\n+            else:\n+                out.append(' + ' + s)\n+        return prettyForm(''.join(out))\n \n     def _print_MatMul(self, expr):\n-        args = list(expr.args)\n+        # Handle scalar coefficients in MatMul for pretty printing\n+        try:\n+            coeff, mats = expr.as_coeff_matrices()\n+        except Exception:\n+            # fallback to previous behavior\n+            args = list(expr.args)\n+            from sympy import Add, MatAdd, HadamardProduct\n+            for i, a in enumerate(args):\n+                if (isinstance(a, (Add, MatAdd, HadamardProduct))\n+                        and len(expr.args) > 1):\n+                    args[i] = prettyForm(*self._print(a).parens())\n+                else:\n+                    args[i] = self._print(a)\n+            return prettyForm.__mul__(*args)\n+\n         from sympy import Add, MatAdd, HadamardProduct\n-        for i, a in enumerate(args):\n+        pforms = []\n+        for a in mats:\n             if (isinstance(a, (Add, MatAdd, HadamardProduct))\n-                    and len(expr.args) > 1):\n-                args[i] = prettyForm(*self._print(a).parens())\n+                    and len(mats) > 1):\n+                pf = prettyForm(*self._print(a).parens())\n             else:\n-                args[i] = self._print(a)\n-\n-        return prettyForm.__mul__(*args)\n+                pf = self._print(a)\n+            # Ensure we have prettyForm instances\n+            if not isinstance(pf, prettyForm):\n+                try:\n+                    pf = prettyForm(*pf)  # in case pf is a (string, baseline) tuple\n+                except Exception:\n+                    pf = prettyForm(str(pf))\n+            pforms.append(pf)\n+\n+        if coeff == 1:\n+            return prettyForm.__mul__(*pforms)\n+        if coeff == -1:\n+            sign = prettyForm('-')\n+            return prettyForm.__mul__(sign, *pforms)\n+        # other coefficients\n+        coeff_pf = self._print(coeff)\n+        if not isinstance(coeff_pf, prettyForm):\n+            coeff_pf = prettyForm(str(coeff_pf))\n+        return prettyForm.__mul__(coeff_pf, *pforms)\n \n     def _print_DotProduct(self, expr):\n         args = list(expr.args)\ndiff --git a/sympy/printing/pretty/stringpict.py b/sympy/printing/pretty/stringpict.py\nindex 82073c128..b376ea075 100644\n--- a/sympy/printing/pretty/stringpict.py\n+++ b/sympy/printing/pretty/stringpict.py\n@@ -447,7 +447,23 @@ def __mul__(self, *others):\n             if arg.binding > prettyForm.MUL:\n                 arg = stringPict(*arg.parens())\n             result.append(arg)\n+        # Coerce non-prettyForm items (but leave string symbols like the multiplication\n+        # sign untouched) to prettyForm so later accesses to .picture and .baseline are safe.\n+        for idx, item in enumerate(result):\n+            # Leave plain strings (such as xsym('*')) unchanged since the code relies on them.\n+            if isinstance(item, str):\n+                continue\n+            if not hasattr(item, 'picture'):\n+                try:\n+                    result[idx] = prettyForm(str(item))\n+                except Exception:\n+                    result[idx] = prettyForm(str(item))\n         len_res = len(result)\n+        # If there is a leading '-' followed by a multiplication symbol, remove\n+        # the multiplication symbol so that - * X becomes - X (unary minus).\n+        if len_res > 1 and result[0] == '-' and result[1] == xsym('*'):\n+            result.pop(1)\n+            len_res -= 1\n         for i in range(len_res):\n             if i < len_res - 1 and result[i] == '-1' and result[i + 1] == xsym('*'):\n                 # substitute -1 by -, like in -1*x -> -x\n@@ -459,8 +475,13 @@ def __mul__(self, *others):\n             # This test was failing to catch a prettyForm.__mul__(prettyForm(\"-1\", 0, 6)) being negative\n             bin = prettyForm.NEG\n             if result[0] == '-':\n-                right = result[1]\n-                if right.picture[right.baseline][0] == '-':\n+                # find the first argument that has a picture (skip strings like xsym('*'))\n+                right = None\n+                for el in result[1:]:\n+                    if hasattr(el, 'picture'):\n+                        right = el\n+                        break\n+                if right is not None and right.picture[right.baseline][0] == '-':\n                     result[0] = '- '\n         else:\n             bin = prettyForm.MUL\ndiff --git a/sympy/printing/str.py b/sympy/printing/str.py\nindex 0baefe0f7..8b33567f0 100644\n--- a/sympy/printing/str.py\n+++ b/sympy/printing/str.py\n@@ -304,16 +304,48 @@ def _print_Mul(self, expr):\n             return sign + '*'.join(a_str) + \"/(%s)\" % '*'.join(b_str)\n \n     def _print_MatMul(self, expr):\n-        return '*'.join([self.parenthesize(arg, precedence(expr))\n-            for arg in expr.args])\n+        # Handle scalar coefficients in MatMul (e.g., (-1)*A -> -A)\n+        try:\n+            coeff, mats = expr.as_coeff_matrices()\n+        except Exception:\n+            # Fallback to default behavior\n+            return '*'.join([self.parenthesize(arg, precedence(expr))\n+                for arg in expr.args])\n+\n+        parts = [self.parenthesize(m, precedence(expr)) for m in mats]\n+        if coeff == 1:\n+            return '*'.join(parts)\n+        # For negative unit coefficient, use unary minus\n+        if coeff == -1:\n+            if parts:\n+                return \"-\" + \"*\".join(parts)\n+            else:\n+                return \"-1\"\n+        # Other coefficients: prepend coefficient\n+        coeff_str = self.parenthesize(coeff, precedence(expr))\n+        if parts:\n+            return coeff_str + \"*\" + \"*\".join(parts)\n+        else:\n+            return coeff_str\n \n     def _print_HadamardProduct(self, expr):\n         return '.*'.join([self.parenthesize(arg, precedence(expr))\n             for arg in expr.args])\n \n     def _print_MatAdd(self, expr):\n-        return ' + '.join([self.parenthesize(arg, precedence(expr))\n-            for arg in expr.args])\n+        parts = [self.parenthesize(arg, precedence(expr)) for arg in expr.args]\n+        if not parts:\n+            return ''\n+        s = parts[0]\n+        if s.startswith('-'):\n+            s = '-' + s[1:].lstrip()\n+        out = [s]\n+        for p in parts[1:]:\n+            if p.startswith('-'):\n+                out.append(' - ' + p[1:].lstrip())\n+            else:\n+                out.append(' + ' + p)\n+        return ''.join(out)\n \n     def _print_NaN(self, expr):\n         return 'nan'\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 27,
+    "agent_cost": 0.09953435,
+    "agent_calls": 27,
+    "agent_input_tokens": 576299,
+    "agent_output_tokens": 37173,
+    "agent_time": 502.12043738365173,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 27
+  },
+  {
+    "run": "bon_r2",
+    "patch": "",
+    "status": "empty",
+    "resolved": false,
+    "steps": 30,
+    "agent_cost": 0.06379735,
+    "agent_calls": 30,
+    "agent_input_tokens": 695055,
+    "agent_output_tokens": 17996,
+    "agent_time": 248.7602617740631,
+    "exit_status": "LimitsExceeded",
+    "dup_of": null,
+    "n_traj_steps": 30
+  },
+  {
+    "run": "bon_r3",
+    "patch": "",
+    "status": "empty",
+    "resolved": false,
+    "steps": 30,
+    "agent_cost": 0.06240095000000001,
+    "agent_calls": 30,
+    "agent_input_tokens": 665607,
+    "agent_output_tokens": 18286,
+    "agent_time": 457.5512113571167,
+    "exit_status": "LimitsExceeded",
+    "dup_of": null,
+    "n_traj_steps": 30
+  },
+  {
+    "run": "bon_r4",
+    "patch": "",
+    "status": "empty",
+    "resolved": false,
+    "steps": 30,
+    "agent_cost": 0.07614895,
+    "agent_calls": 30,
+    "agent_input_tokens": 634575,
+    "agent_output_tokens": 25511,
+    "agent_time": 507.3850030899048,
+    "exit_status": "LimitsExceeded",
+    "dup_of": null,
+    "n_traj_steps": 30
+  }
+]

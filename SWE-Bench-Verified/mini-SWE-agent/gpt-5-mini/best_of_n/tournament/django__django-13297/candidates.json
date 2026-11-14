@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/views/generic/base.py b/django/views/generic/base.py\nindex ea5baca08d..2562193245 100644\n--- a/django/views/generic/base.py\n+++ b/django/views/generic/base.py\n@@ -27,6 +27,27 @@ class ContextMixin:\n         kwargs.setdefault('view', self)\n         if self.extra_context is not None:\n             kwargs.update(self.extra_context)\n+        # Unwrap SimpleLazyObject values so they are usable in contexts and\n+        # when passed to APIs (e.g. ORM filters) that don't accept proxy objects.\n+        for key, value in list(kwargs.items()):\n+            try:\n+                from django.utils.functional import SimpleLazyObject\n+            except Exception:\n+                SimpleLazyObject = None\n+            if SimpleLazyObject is not None and isinstance(value, SimpleLazyObject):\n+                try:\n+                    # Force evaluation of the lazy object. _setup() will populate\n+                    # the internal _wrapped attribute. It's safe to call even if\n+                    # already initialized (per SimpleLazyObject contract).\n+                    value._setup()\n+                    kwargs[key] = getattr(value, '_wrapped', value)\n+                except Exception:\n+                    # As a fallback, coerce to string so template/ORM usage won't crash.\n+                    try:\n+                        kwargs[key] = str(value)\n+                    except Exception:\n+                        # If everything fails, leave the original value.\n+                        kwargs[key] = value\n         return kwargs\n \n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 9,
+    "agent_cost": 0.014253749999999999,
+    "agent_calls": 9,
+    "agent_input_tokens": 63247,
+    "agent_output_tokens": 5125,
+    "agent_time": 78.6874840259552,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 9
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/views/generic/base.py b/django/views/generic/base.py\nindex ea5baca08d..986611e96a 100644\n--- a/django/views/generic/base.py\n+++ b/django/views/generic/base.py\n@@ -24,10 +24,20 @@ class ContextMixin:\n     extra_context = None\n \n     def get_context_data(self, **kwargs):\n-        kwargs.setdefault('view', self)\n-        if self.extra_context is not None:\n-            kwargs.update(self.extra_context)\n-        return kwargs\n+            kwargs.setdefault('view', self)\n+            if self.extra_context is not None:\n+                kwargs.update(self.extra_context)\n+            # Evaluate any LazyObject instances so that context consumers receive\n+            # concrete values instead of SimpleLazyObject wrappers that may cause\n+            # problems when passed to other APIs (e.g., DB lookups).\n+            from django.utils.functional import LazyObject, empty as _empty\n+            for key, value in list(kwargs.items()):\n+                if isinstance(value, LazyObject):\n+                    if getattr(value, '_wrapped', _empty) is _empty:\n+                        # Force initialization of the lazy object.\n+                        value._setup()\n+                    kwargs[key] = value._wrapped\n+            return kwargs\n \n \n class View:\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 15,
+    "agent_cost": 0.02055465,
+    "agent_calls": 15,
+    "agent_input_tokens": 122601,
+    "agent_output_tokens": 7293,
+    "agent_time": 125.4594554901123,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 15
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/views/generic/base.py b/django/views/generic/base.py\nindex ea5baca08d..a2b8a45a9f 100644\n--- a/django/views/generic/base.py\n+++ b/django/views/generic/base.py\n@@ -159,9 +159,27 @@ class TemplateView(TemplateResponseMixin, ContextMixin, View):\n     def get(self, request, *args, **kwargs):\n         # RemovedInDjango40Warning: when the deprecation ends, replace with:\n         #   context = self.get_context_data()\n-        context_kwargs = _wrap_url_kwargs_with_deprecation_warning(kwargs)\n-        context = self.get_context_data(**context_kwargs)\n-        return self.render_to_response(context)\n+        # Pass original URL kwargs to get_context_data so that code which\n+        # expects plain values (rather than SimpleLazyObject wrappers) can\n+        # operate on them during context construction. We still want to\n+        # warn when templates access these values, so wrap any URL kwargs\n+        # that remain in the returned context with SimpleLazyObject instances\n+        # that emit the deprecation warning lazily.\n+        context = self.get_context_data(**kwargs)\n+        wrapped_context = dict(context)\n+        for key, value in kwargs.items():\n+            if key in wrapped_context and wrapped_context[key] is value:\n+                @SimpleLazyObject\n+                def access_value(key=key, value=value):\n+                    warnings.warn(\n+                        'TemplateView passing URL kwargs to the context is '\n+                        'deprecated. Reference %s in your template through '\n+                        'view.kwargs instead.' % key,\n+                        RemovedInDjango40Warning, stacklevel=2,\n+                    )\n+                    return value\n+                wrapped_context[key] = access_value\n+        return self.render_to_response(wrapped_context)\n \n \n # RemovedInDjango40Warning\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 13,
+    "agent_cost": 0.019859599999999998,
+    "agent_calls": 13,
+    "agent_input_tokens": 105456,
+    "agent_output_tokens": 6727,
+    "agent_time": 93.0185661315918,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 13
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/views/generic/base.py b/django/views/generic/base.py\nindex ea5baca08d..4ec7d08031 100644\n--- a/django/views/generic/base.py\n+++ b/django/views/generic/base.py\n@@ -11,7 +11,7 @@ from django.template.response import TemplateResponse\n from django.urls import reverse\n from django.utils.decorators import classonlymethod\n from django.utils.deprecation import RemovedInDjango40Warning\n-from django.utils.functional import SimpleLazyObject\n+from django.utils.functional import SimpleLazyObject, empty\n \n logger = logging.getLogger('django.request')\n \n@@ -27,6 +27,14 @@ class ContextMixin:\n         kwargs.setdefault('view', self)\n         if self.extra_context is not None:\n             kwargs.update(self.extra_context)\n+        # Unwrap SimpleLazyObject values for backward compatibility\n+        for key, value in list(kwargs.items()):\n+            if isinstance(value, SimpleLazyObject):\n+                # Force evaluation if not already set, then extract the wrapped value\n+                if getattr(value, '_wrapped', empty) is empty:\n+                    # Initialize the wrapped object\n+                    value._setup()\n+                kwargs[key] = value._wrapped\n         return kwargs\n \n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 7,
+    "agent_cost": 0.011982999999999999,
+    "agent_calls": 7,
+    "agent_input_tokens": 39932,
+    "agent_output_tokens": 4240,
+    "agent_time": 54.76229953765869,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 7
+  }
+]

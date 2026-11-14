@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/models/expressions.py b/django/db/models/expressions.py\nindex 81f8f79c71..791152241b 100644\n--- a/django/db/models/expressions.py\n+++ b/django/db/models/expressions.py\n@@ -1035,193 +1035,27 @@ class When(Expression):\n         c.result = c.result.resolve_expression(query, allow_joins, reuse, summarize, for_save)\n         return c\n \n-    def as_sql(self, compiler, connection, template=None, **extra_context):\n-        connection.ops.check_expression_support(self)\n-        template_params = extra_context\n-        sql_params = []\n-        condition_sql, condition_params = compiler.compile(self.condition)\n-        template_params['condition'] = condition_sql\n-        sql_params.extend(condition_params)\n-        result_sql, result_params = compiler.compile(self.result)\n-        template_params['result'] = result_sql\n-        sql_params.extend(result_params)\n-        template = template or self.template\n-        return template % template_params, sql_params\n-\n-    def get_group_by_cols(self, alias=None):\n-        # This is not a complete expression and cannot be used in GROUP BY.\n-        cols = []\n-        for source in self.get_source_expressions():\n-            cols.extend(source.get_group_by_cols())\n-        return cols\n-\n-\n-@deconstructible(path='django.db.models.Case')\n-class Case(SQLiteNumericMixin, Expression):\n-    \"\"\"\n-    An SQL searched CASE expression:\n-\n-        CASE\n-            WHEN n > 0\n-                THEN 'positive'\n-            WHEN n < 0\n-                THEN 'negative'\n-            ELSE 'zero'\n-        END\n-    \"\"\"\n-    template = 'CASE %(cases)s ELSE %(default)s END'\n-    case_joiner = ' '\n-\n-    def __init__(self, *cases, default=None, output_field=None, **extra):\n-        if not all(isinstance(case, When) for case in cases):\n-            raise TypeError(\"Positional arguments must all be When objects.\")\n-        super().__init__(output_field)\n-        self.cases = list(cases)\n-        self.default = self._parse_expressions(default)[0]\n-        self.extra = extra\n-\n-    def __str__(self):\n-        return \"CASE %s, ELSE %r\" % (', '.join(str(c) for c in self.cases), self.default)\n-\n-    def __repr__(self):\n-        return \"<%s: %s>\" % (self.__class__.__name__, self)\n-\n-    def get_source_expressions(self):\n-        return self.cases + [self.default]\n-\n-    def set_source_expressions(self, exprs):\n-        *self.cases, self.default = exprs\n-\n-    def resolve_expression(self, query=None, allow_joins=True, reuse=None, summarize=False, for_save=False):\n-        c = self.copy()\n-        c.is_summary = summarize\n-        for pos, case in enumerate(c.cases):\n-            c.cases[pos] = case.resolve_expression(query, allow_joins, reuse, summarize, for_save)\n-        c.default = c.default.resolve_expression(query, allow_joins, reuse, summarize, for_save)\n-        return c\n-\n-    def copy(self):\n-        c = super().copy()\n-        c.cases = c.cases[:]\n-        return c\n-\n-    def as_sql(self, compiler, connection, template=None, case_joiner=None, **extra_context):\n-        connection.ops.check_expression_support(self)\n-        if not self.cases:\n-            return compiler.compile(self.default)\n-        template_params = {**self.extra, **extra_context}\n-        case_parts = []\n-        sql_params = []\n-        for case in self.cases:\n-            try:\n-                case_sql, case_params = compiler.compile(case)\n-            except EmptyResultSet:\n-                continue\n-            case_parts.append(case_sql)\n-            sql_params.extend(case_params)\n-        default_sql, default_params = compiler.compile(self.default)\n-        if not case_parts:\n-            return default_sql, default_params\n-        case_joiner = case_joiner or self.case_joiner\n-        template_params['cases'] = case_joiner.join(case_parts)\n-        template_params['default'] = default_sql\n-        sql_params.extend(default_params)\n-        template = template or template_params.get('template', self.template)\n-        sql = template % template_params\n-        if self._output_field_or_none is not None:\n-            sql = connection.ops.unification_cast_sql(self.output_field) % sql\n-        return sql, sql_params\n-\n-    def get_group_by_cols(self, alias=None):\n-        if not self.cases:\n-            return self.default.get_group_by_cols(alias)\n-        return super().get_group_by_cols(alias)\n-\n-\n-class Subquery(BaseExpression, Combinable):\n-    \"\"\"\n-    An explicit subquery. It may contain OuterRef() references to the outer\n-    query which will be resolved when it is applied to that query.\n-    \"\"\"\n-    template = '(%(subquery)s)'\n-    contains_aggregate = False\n-    empty_result_set_value = None\n-\n-    def __init__(self, queryset, output_field=None, **extra):\n-        # Allow the usage of both QuerySet and sql.Query objects.\n-        self.query = getattr(queryset, 'query', queryset).clone()\n-        self.query.subquery = True\n-        self.extra = extra\n-        super().__init__(output_field)\n-\n-    def get_source_expressions(self):\n-        return [self.query]\n-\n-    def set_source_expressions(self, exprs):\n-        self.query = exprs[0]\n-\n-    def _resolve_output_field(self):\n-        return self.query.output_field\n-\n-    def copy(self):\n-        clone = super().copy()\n-        clone.query = clone.query.clone()\n-        return clone\n-\n-    @property\n-    def external_aliases(self):\n-        return self.query.external_aliases\n-\n-    def get_external_cols(self):\n-        return self.query.get_external_cols()\n-\n-    def as_sql(self, compiler, connection, template=None, query=None, **extra_context):\n-        connection.ops.check_expression_support(self)\n-        template_params = {**self.extra, **extra_context}\n-        query = query or self.query\n-        subquery_sql, sql_params = query.as_sql(compiler, connection)\n-        template_params['subquery'] = subquery_sql[1:-1]\n-\n-        template = template or template_params.get('template', self.template)\n-        sql = template % template_params\n-        return sql, sql_params\n-\n-    def get_group_by_cols(self, alias=None):\n-        # If this expression is referenced by an alias for an explicit GROUP BY\n-        # through values() a reference to this expression and not the\n-        # underlying .query must be returned to ensure external column\n-        # references are not grouped against as well.\n-        if alias:\n-            return [Ref(alias, self)]\n-        return self.query.get_group_by_cols()\n-\n-\n-class Exists(Subquery):\n-    template = 'EXISTS(%(subquery)s)'\n-    output_field = fields.BooleanField()\n-\n-    def __init__(self, queryset, negated=False, **kwargs):\n-        self.negated = negated\n-        super().__init__(queryset, **kwargs)\n-\n-    def __invert__(self):\n-        clone = self.copy()\n-        clone.negated = not self.negated\n-        return clone\n-\n     def as_sql(self, compiler, connection, template=None, **extra_context):\n         query = self.query.exists(using=connection.alias)\n-        sql, params = super().as_sql(\n-            compiler,\n-            connection,\n-            template=template,\n-            query=query,\n-            **extra_context,\n-        )\n+        try:\n+            sql, params = super().as_sql(\n+                compiler,\n+                connection,\n+                template=template,\n+                query=query,\n+                **extra_context,\n+            )\n+        except EmptyResultSet:\n+            # An empty inner query makes EXISTS(...) evaluate to False.\n+            # Compile a Value(False) so the where-node/parent expression\n+            # handling treats it as a concrete boolean value instead of\n+            # propagating EmptyResultSet (which would make the whole WHERE\n+            # clause empty/impossible).\n+            sql, params = compiler.compile(Value(False))\n         if self.negated:\n+            # NOT EXISTS(...) or NOT <boolean>\n             sql = 'NOT {}'.format(sql)\n         return sql, params\n-\n     def select_format(self, compiler, sql, params):\n         # Wrap EXISTS() with a CASE WHEN expression if a database backend\n         # (e.g. Oracle) doesn't support boolean expression in SELECT or GROUP\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 19,
+    "agent_cost": 0.034868149999999994,
+    "agent_calls": 19,
+    "agent_input_tokens": 205583,
+    "agent_output_tokens": 10413,
+    "agent_time": 155.77843809127808,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 19
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/models/sql/where.py b/django/db/models/sql/where.py\nindex 50ff13be75..e3dfc4cea6 100644\n--- a/django/db/models/sql/where.py\n+++ b/django/db/models/sql/where.py\n@@ -80,7 +80,14 @@ class WhereNode(tree.Node):\n             try:\n                 sql, params = compiler.compile(child)\n             except EmptyResultSet:\n-                empty_needed -= 1\n+                # If a child raises EmptyResultSet, it means the child matches\n+                # nothing. However, if that child is negated, the negation\n+                # of an empty set matches everything, so we should count it\n+                # as a full node instead of an empty one.\n+                if getattr(child, 'negated', False):\n+                    full_needed -= 1\n+                else:\n+                    empty_needed -= 1\n             else:\n                 if sql:\n                     result.append(sql)\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 29,
+    "agent_cost": 0.053831750000000005,
+    "agent_calls": 29,
+    "agent_input_tokens": 297559,
+    "agent_output_tokens": 20825,
+    "agent_time": 376.9646530151367,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 29
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/models/expressions.py b/django/db/models/expressions.py\nindex 81f8f79c71..b7b18183e9 100644\n--- a/django/db/models/expressions.py\n+++ b/django/db/models/expressions.py\n@@ -1211,18 +1211,26 @@ class Exists(Subquery):\n \n     def as_sql(self, compiler, connection, template=None, **extra_context):\n         query = self.query.exists(using=connection.alias)\n-        sql, params = super().as_sql(\n-            compiler,\n-            connection,\n-            template=template,\n-            query=query,\n-            **extra_context,\n-        )\n+        try:\n+            sql, params = super().as_sql(\n+                compiler,\n+                connection,\n+                template=template,\n+                query=query,\n+                **extra_context,\n+            )\n+        except EmptyResultSet:\n+            # An empty subquery in EXISTS() evaluates to FALSE, while NOT EXISTS()\n+            # evaluates to TRUE. Return an always-false/true predicate so the\n+            # expression compiles to SQL instead of propagating EmptyResultSet\n+            # and possibly eliding unrelated WHERE clauses.\n+            if self.negated:\n+                return '1 = 1', []\n+            return '0 = 1', []\n         if self.negated:\n             sql = 'NOT {}'.format(sql)\n         return sql, params\n-\n-    def select_format(self, compiler, sql, params):\n+def select_format(self, compiler, sql, params):\n         # Wrap EXISTS() with a CASE WHEN expression if a database backend\n         # (e.g. Oracle) doesn't support boolean expression in SELECT or GROUP\n         # BY list.\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 20,
+    "agent_cost": 0.0271135,
+    "agent_calls": 20,
+    "agent_input_tokens": 253790,
+    "agent_output_tokens": 7393,
+    "agent_time": 127.87798261642456,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 20
+  },
+  {
+    "run": "bon_r4",
+    "patch": "",
+    "status": "empty",
+    "resolved": false,
+    "steps": 22,
+    "agent_cost": 0.035833050000000005,
+    "agent_calls": 22,
+    "agent_input_tokens": 277688,
+    "agent_output_tokens": 10344,
+    "agent_time": 140.10922002792358,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 22
+  }
+]

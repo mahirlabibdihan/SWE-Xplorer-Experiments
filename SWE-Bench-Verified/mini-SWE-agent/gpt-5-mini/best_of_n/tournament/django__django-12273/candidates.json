@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/models/fields/related_descriptors.py b/django/db/models/fields/related_descriptors.py\nindex 451d0b4e1f..dc76b273eb 100644\n--- a/django/db/models/fields/related_descriptors.py\n+++ b/django/db/models/fields/related_descriptors.py\n@@ -77,6 +77,16 @@ class ForeignKeyDeferredAttribute(DeferredAttribute):\n         if instance.__dict__.get(self.field.attname) != value and self.field.is_cached(instance):\n             self.field.delete_cached_value(instance)\n         instance.__dict__[self.field.attname] = value\n+        # If this is a primary key that is a parent-link (multi-table inheritance)\n+        # and it is being cleared, mark the instance as a to-be-added instance\n+        # so that save() will perform an INSERT rather than an UPDATE.\n+        try:\n+            remote_field = getattr(self.field, 'remote_field', None)\n+        except Exception:\n+            remote_field = None\n+        if self.field.primary_key and remote_field is not None and getattr(remote_field, 'parent_link', False):\n+            if value is None:\n+                instance._state.adding = True\n \n \n class ForwardManyToOneDescriptor:\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 18,
+    "agent_cost": 0.025371650000000003,
+    "agent_calls": 18,
+    "agent_input_tokens": 189949,
+    "agent_output_tokens": 8267,
+    "agent_time": 137.35096168518066,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 18
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/models/base.py b/django/db/models/base.py\nindex 844c01e95e..df01df4dbc 100644\n--- a/django/db/models/base.py\n+++ b/django/db/models/base.py\n@@ -804,9 +804,11 @@ class Model(metaclass=ModelBase):\n         inserted = False\n         for parent, field in meta.parents.items():\n             # Make sure the link fields are synced between parent and self.\n-            if (field and getattr(self, parent._meta.pk.attname) is None and\n-                    getattr(self, field.attname) is not None):\n-                setattr(self, parent._meta.pk.attname, getattr(self, field.attname))\n+            if field and getattr(self, parent._meta.pk.attname) is None and getattr(self, field.attname) is not None:\n+                # If the parent primary key has been cleared on the instance, avoid copying the\n+                # stale child link value back to the parent. Clear the child link so a\n+                # new parent record will be inserted.\n+                setattr(self, field.attname, None)\n             parent_inserted = self._save_parents(cls=parent, using=using, update_fields=update_fields)\n             updated = self._save_table(\n                 cls=parent, using=using, update_fields=update_fields,\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 10,
+    "agent_cost": 0.0204023,
+    "agent_calls": 10,
+    "agent_input_tokens": 60926,
+    "agent_output_tokens": 8259,
+    "agent_time": 112.74096298217773,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 10
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/models/base.py b/django/db/models/base.py\nindex 844c01e95e..856623fca4 100644\n--- a/django/db/models/base.py\n+++ b/django/db/models/base.py\n@@ -804,9 +804,11 @@ class Model(metaclass=ModelBase):\n         inserted = False\n         for parent, field in meta.parents.items():\n             # Make sure the link fields are synced between parent and self.\n-            if (field and getattr(self, parent._meta.pk.attname) is None and\n-                    getattr(self, field.attname) is not None):\n-                setattr(self, parent._meta.pk.attname, getattr(self, field.attname))\n+            if field and getattr(self, parent._meta.pk.attname) is None and getattr(self, field.attname) is not None:\n+                    # If the parent PK was cleared on self, clear the child link as well\n+                    # so that the parent will be INSERTed instead of the existing row\n+                    # being UPDATEd by restoring the old PK value from the link.\n+                    setattr(self, field.attname, None)\n             parent_inserted = self._save_parents(cls=parent, using=using, update_fields=update_fields)\n             updated = self._save_table(\n                 cls=parent, using=using, update_fields=update_fields,\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 11,
+    "agent_cost": 0.021401350000000003,
+    "agent_calls": 11,
+    "agent_input_tokens": 83607,
+    "agent_output_tokens": 6917,
+    "agent_time": 97.67678427696228,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 11
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/db/models/base.py b/django/db/models/base.py\nindex 844c01e95e..56fe1dd025 100644\n--- a/django/db/models/base.py\n+++ b/django/db/models/base.py\n@@ -804,9 +804,11 @@ class Model(metaclass=ModelBase):\n         inserted = False\n         for parent, field in meta.parents.items():\n             # Make sure the link fields are synced between parent and self.\n-            if (field and getattr(self, parent._meta.pk.attname) is None and\n-                    getattr(self, field.attname) is not None):\n-                setattr(self, parent._meta.pk.attname, getattr(self, field.attname))\n+            parent_pk_attname = parent._meta.pk.attname\n+            if (field and getattr(self, parent_pk_attname) is None and\n+                    getattr(self, field.attname) is not None and\n+                    parent_pk_attname not in self.__dict__):\n+                setattr(self, parent_pk_attname, getattr(self, field.attname))\n             parent_inserted = self._save_parents(cls=parent, using=using, update_fields=update_fields)\n             updated = self._save_table(\n                 cls=parent, using=using, update_fields=update_fields,\ndiff --git a/reproduce.py b/reproduce.py\nnew file mode 100644\nindex 0000000000..383fa3c7cb\n--- /dev/null\n+++ b/reproduce.py\n@@ -0,0 +1,44 @@\n+import sys\n+from django.conf import settings\n+settings.configure(\n+    DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}},\n+    INSTALLED_APPS=[],\n+    SECRET_KEY='test',\n+)\n+import django\n+django.setup()\n+from django.db import models, connection, transaction\n+\n+class Item(models.Model):\n+    uid = models.AutoField(primary_key=True, editable=False)\n+    f = models.BooleanField(default=False)\n+    def reset(self):\n+        self.uid = None\n+        self.f = False\n+    class Meta:\n+        app_label = 'tests_app'\n+\n+class Derived(Item):\n+    class Meta:\n+        app_label = 'tests_app'\n+\n+# Create tables\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Item)\n+    schema_editor.create_model(Derived)\n+\n+# Reproduce sequence\n+d = Derived.objects.create(f=True)  # create first object\n+item = Item.objects.get(pk=d.pk)\n+obj1 = item.derived\n+obj1.reset()\n+obj1.save()  # should INSERT, not overwrite existing\n+obj = Item.objects.get(pk=d.pk)\n+print(\"f value after save:\", obj.f)\n+# If our fix worked, f should be False\n+if obj.f is False:\n+    print(\"SUCCESS\")\n+    sys.exit(0)\n+else:\n+    print(\"FAIL\")\n+    sys.exit(1)\ndiff --git a/reproduce_check.py b/reproduce_check.py\nnew file mode 100644\nindex 0000000000..d53e70115c\n--- /dev/null\n+++ b/reproduce_check.py\n@@ -0,0 +1,41 @@\n+import sys\n+from django.conf import settings\n+settings.configure(\n+    DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}},\n+    INSTALLED_APPS=[],\n+    SECRET_KEY='test',\n+)\n+import django\n+django.setup()\n+from django.db import models, connection\n+\n+class Item(models.Model):\n+    uid = models.AutoField(primary_key=True, editable=False)\n+    f = models.BooleanField(default=False)\n+    def reset(self):\n+        self.uid = None\n+        self.f = False\n+    class Meta:\n+        app_label = 'tests_app'\n+\n+class Derived(Item):\n+    class Meta:\n+        app_label = 'tests_app'\n+\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Item)\n+    schema_editor.create_model(Derived)\n+\n+d = Derived.objects.create(f=True)\n+item = Item.objects.get(pk=d.pk)\n+obj1 = item.derived\n+obj1.reset()\n+obj1.save()\n+obj = Item.objects.get(pk=d.pk)\n+print(\"Original parent f value after saving reset child:\", obj.f)\n+if obj.f is True:\n+    print(\"SUCCESS\")\n+    sys.exit(0)\n+else:\n+    print(\"FAIL\")\n+    sys.exit(1)\ndiff --git a/reproduce_inspect.py b/reproduce_inspect.py\nnew file mode 100644\nindex 0000000000..60040e82b3\n--- /dev/null\n+++ b/reproduce_inspect.py\n@@ -0,0 +1,44 @@\n+import sys\n+from django.conf import settings\n+settings.configure(\n+    DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}},\n+    INSTALLED_APPS=[],\n+    SECRET_KEY='test',\n+)\n+import django\n+django.setup()\n+from django.db import models, connection\n+\n+class Item(models.Model):\n+    uid = models.AutoField(primary_key=True, editable=False)\n+    f = models.BooleanField(default=False)\n+    def reset(self):\n+        self.uid = None\n+        self.f = False\n+    class Meta:\n+        app_label = 'tests_app'\n+\n+class Derived(Item):\n+    class Meta:\n+        app_label = 'tests_app'\n+\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Item)\n+    schema_editor.create_model(Derived)\n+\n+d = Derived.objects.create(f=True)\n+print(\"After create, Derived.__dict__:\", d.__dict__)\n+print(\"Item meta pk attname:\", Item._meta.pk.attname)\n+print(\"Derived meta pk attname:\", Derived._meta.pk.attname)\n+print(\"Derived local fields and attnames:\")\n+for f in Derived._meta.local_concrete_fields:\n+    print(\" \", f.name, f.attname, \"primary_key=\", f.primary_key, \"remote_field=\", getattr(f, 'remote_field', None))\n+item = Item.objects.get(pk=d.pk)\n+obj1 = item.derived\n+print(\"Retrieved obj1.__dict__ before reset:\", obj1.__dict__)\n+obj1.reset()\n+print(\"obj1.__dict__ after reset:\", obj1.__dict__)\n+obj1.save()\n+print(\"obj1.__dict__ after save:\", obj1.__dict__)\n+obj = Item.objects.get(pk=d.pk)\n+print(\"Final parent f value:\", obj.f)\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 15,
+    "agent_cost": 0.0269728,
+    "agent_calls": 15,
+    "agent_input_tokens": 128448,
+    "agent_output_tokens": 10232,
+    "agent_time": 124.44152569770813,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 15
+  }
+]

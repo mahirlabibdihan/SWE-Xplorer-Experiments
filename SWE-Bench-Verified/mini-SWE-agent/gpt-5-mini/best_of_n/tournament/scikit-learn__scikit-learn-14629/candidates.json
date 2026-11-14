@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/sklearn/model_selection/_validation.py b/sklearn/model_selection/_validation.py\nindex 95669a212..d48ce5188 100644\n--- a/sklearn/model_selection/_validation.py\n+++ b/sklearn/model_selection/_validation.py\n@@ -30,6 +30,18 @@ from ._split import check_cv\n from ..preprocessing import LabelEncoder\n \n \n+def _get_classes(estimator):\n+    \"\"\"Return classes_ for a single-output estimator or a list of classes_ for\n+    multioutput estimators (e.g., MultiOutputClassifier).\n+    \"\"\"\n+    if hasattr(estimator, \"classes_\"):\n+        return estimator.classes_\n+    if hasattr(estimator, \"estimators_\"):\n+        return [getattr(est, \"classes_\", None) for est in estimator.estimators_]\n+    return None\n+\n+\n+\n __all__ = ['cross_validate', 'cross_val_score', 'cross_val_predict',\n            'permutation_test_score', 'learning_curve', 'validation_curve']\n \n@@ -856,14 +868,14 @@ def _fit_and_predict(estimator, X, y, train, test, verbose, fit_params,\n     if method in ['decision_function', 'predict_proba', 'predict_log_proba']:\n         if isinstance(predictions, list):\n             predictions = [_enforce_prediction_order(\n-                estimator.classes_[i_label], predictions[i_label],\n+                _get_classes(estimator)[i_label], predictions[i_label],\n                 n_classes=len(set(y[:, i_label])), method=method)\n                 for i_label in range(len(predictions))]\n         else:\n             # A 2D y array should be a binary label indicator matrix\n             n_classes = len(set(y)) if y.ndim == 1 else y.shape[1]\n             predictions = _enforce_prediction_order(\n-                estimator.classes_, predictions, n_classes, method)\n+                _get_classes(estimator), predictions, n_classes, method)\n     return predictions, test\n \n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 10,
+    "agent_cost": 0.014802250000000001,
+    "agent_calls": 10,
+    "agent_input_tokens": 75153,
+    "agent_output_tokens": 5135,
+    "agent_time": 93.22765350341797,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 10
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/sklearn/model_selection/_validation.py b/sklearn/model_selection/_validation.py\nindex 95669a212..294c5b99d 100644\n--- a/sklearn/model_selection/_validation.py\n+++ b/sklearn/model_selection/_validation.py\n@@ -855,10 +855,28 @@ def _fit_and_predict(estimator, X, y, train, test, verbose, fit_params,\n     predictions = func(X_test)\n     if method in ['decision_function', 'predict_proba', 'predict_log_proba']:\n         if isinstance(predictions, list):\n-            predictions = [_enforce_prediction_order(\n-                estimator.classes_[i_label], predictions[i_label],\n-                n_classes=len(set(y[:, i_label])), method=method)\n-                for i_label in range(len(predictions))]\n+            # Multi-output estimators (e.g., MultiOutputClassifier) return a\n+            # list of prediction arrays, one per output. For those, the\n+            # classes_ attribute is stored on each underlying estimator in\n+            # estimator.estimators_. Otherwise, fall back to estimator.classes_.\n+            new_predictions = []\n+            for i_label in range(len(predictions)):\n+                classes_i = None\n+                if hasattr(estimator, 'estimators_'):\n+                    # estimator.estimators_ may contain clones that have classes_\n+                    est_i = estimator.estimators_[i_label]\n+                    classes_i = getattr(est_i, 'classes_', None)\n+                if classes_i is None:\n+                    # Fallback: try to index estimator.classes_ if possible\n+                    cls_attr = getattr(estimator, 'classes_', None)\n+                    try:\n+                        classes_i = cls_attr[i_label] if cls_attr is not None else None\n+                    except Exception:\n+                        classes_i = cls_attr\n+                new_predictions.append(_enforce_prediction_order(\n+                    classes_i, predictions[i_label],\n+                    n_classes=len(set(y[:, i_label])), method=method))\n+            predictions = new_predictions\n         else:\n             # A 2D y array should be a binary label indicator matrix\n             n_classes = len(set(y)) if y.ndim == 1 else y.shape[1]\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 8,
+    "agent_cost": 0.013732600000000001,
+    "agent_calls": 8,
+    "agent_input_tokens": 48068,
+    "agent_output_tokens": 5221,
+    "agent_time": 92.3773398399353,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 8
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/sklearn/model_selection/_validation.py b/sklearn/model_selection/_validation.py\nindex 95669a212..304f0f69b 100644\n--- a/sklearn/model_selection/_validation.py\n+++ b/sklearn/model_selection/_validation.py\n@@ -855,8 +855,25 @@ def _fit_and_predict(estimator, X, y, train, test, verbose, fit_params,\n     predictions = func(X_test)\n     if method in ['decision_function', 'predict_proba', 'predict_log_proba']:\n         if isinstance(predictions, list):\n+            # Handle meta-estimators (e.g. MultiOutputClassifier) which may\n+            # not expose a top-level ``classes_`` but have per-estimator\n+            # classes via ``estimators_``.\n+            if hasattr(estimator, \"classes_\"):\n+                classes_ = estimator.classes_\n+            elif hasattr(estimator, \"estimators_\"):\n+                classes_ = [getattr(est, \"classes_\", None)\n+                            for est in estimator.estimators_]\n+            else:\n+                classes_ = None\n+            def _classes_for(i):\n+                if classes_ is None:\n+                    # Fallback: infer classes from the provided y for this output\n+                    return np.unique(y[:, i])\n+                if isinstance(classes_, (list, tuple)):\n+                    return classes_[i]\n+                return classes_[i]\n             predictions = [_enforce_prediction_order(\n-                estimator.classes_[i_label], predictions[i_label],\n+                _classes_for(i_label), predictions[i_label],\n                 n_classes=len(set(y[:, i_label])), method=method)\n                 for i_label in range(len(predictions))]\n         else:\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 5,
+    "agent_cost": 0.007436549999999999,
+    "agent_calls": 5,
+    "agent_input_tokens": 17831,
+    "agent_output_tokens": 2915,
+    "agent_time": 46.66937708854675,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 5
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/sklearn/model_selection/_validation.py b/sklearn/model_selection/_validation.py\nindex 95669a212..3a2b96027 100644\n--- a/sklearn/model_selection/_validation.py\n+++ b/sklearn/model_selection/_validation.py\n@@ -853,17 +853,32 @@ def _fit_and_predict(estimator, X, y, train, test, verbose, fit_params,\n         estimator.fit(X_train, y_train, **fit_params)\n     func = getattr(estimator, method)\n     predictions = func(X_test)\n-    if method in ['decision_function', 'predict_proba', 'predict_log_proba']:\n+    if method in [\"decision_function\", \"predict_proba\", \"predict_log_proba\"]:\n         if isinstance(predictions, list):\n-            predictions = [_enforce_prediction_order(\n-                estimator.classes_[i_label], predictions[i_label],\n-                n_classes=len(set(y[:, i_label])), method=method)\n-                for i_label in range(len(predictions))]\n+            # Handle estimators with per-output estimators having their own classes_\n+            per_output_classes = None\n+            if hasattr(estimator, \"estimators_\") and estimator.estimators_ is not None:\n+                per_output_classes = [getattr(est, \"classes_\", None) for est in estimator.estimators_]\n+            if per_output_classes is not None and all(c is not None for c in per_output_classes):\n+                predictions = [_enforce_prediction_order(\n+                    per_output_classes[i_label], predictions[i_label],\n+                    n_classes=len(set(y[:, i_label])), method=method)\n+                    for i_label in range(len(predictions))]\n+            else:\n+                est_classes = getattr(estimator, \"classes_\", None)\n+                if est_classes is not None:\n+                    predictions = [_enforce_prediction_order(\n+                        est_classes[i_label], predictions[i_label],\n+                        n_classes=len(set(y[:, i_label])), method=method)\n+                        for i_label in range(len(predictions))]\n+                else:\n+                    # As a last resort, leave predictions as-is\n+                    predictions = [predictions[i_label] for i_label in range(len(predictions))]\n         else:\n             # A 2D y array should be a binary label indicator matrix\n             n_classes = len(set(y)) if y.ndim == 1 else y.shape[1]\n             predictions = _enforce_prediction_order(\n-                estimator.classes_, predictions, n_classes, method)\n+                getattr(estimator, \"classes_\", None), predictions, n_classes, method)\n     return predictions, test\n \n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 9,
+    "agent_cost": 0.0163495,
+    "agent_calls": 9,
+    "agent_input_tokens": 74110,
+    "agent_output_tokens": 5679,
+    "agent_time": 98.15221905708313,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 9
+  }
+]

@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/backends/postgresql/operations.py b/django/db/backends/postgresql/operations.py\nindex 8d19872bea..fdfc194c6c 100644\n--- a/django/db/backends/postgresql/operations.py\n+++ b/django/db/backends/postgresql/operations.py\n@@ -44,10 +44,26 @@ class DatabaseOperations(BaseDatabaseOperations):\n         return \"DATE_TRUNC('%s', %s)\" % (lookup_type, field_name)\n \n     def _prepare_tzname_delta(self, tzname):\n-        if '+' in tzname:\n-            return tzname.replace('+', '-')\n-        elif '-' in tzname:\n-            return tzname.replace('-', '+')\n+        \"\"\"Normalize timezone names for use in AT TIME ZONE.\n+\n+        - If tzname is a simple numeric offset like '+10' or '-05:30', flip the sign\n+          (historical behavior expected by PostgreSQL translation).\n+        - If tzname is a named 'Etc/GMT\u00b1N' zone, extract and return the signed offset\n+          portion (do not flip), e.g. 'Etc/GMT-10' -> '-10'.\n+        - Otherwise, return tzname unchanged.\n+        \"\"\"\n+        import re\n+        if not tzname:\n+            return tzname\n+        # Numeric offsets starting with a sign (e.g. '+10', '-05:30'): flip the sign.\n+        if re.match(r'^[+-]\\d', tzname):\n+            if tzname.startswith('+'):\n+                return tzname.replace('+', '-', 1)\n+            return tzname.replace('-', '+', 1)\n+        # Named zones like 'Etc/GMT-10' -> extract the sign+number and return as-is.\n+        m = re.search(r'(?:Etc/GMT)([+-]\\d{1,2}(?::\\d{2})?)', tzname)\n+        if m:\n+            return m.group(1)\n         return tzname\n \n     def _convert_field_to_tz(self, field_name, tzname):\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 9,
+    "agent_cost": 0.021023149999999997,
+    "agent_calls": 9,
+    "agent_input_tokens": 78043,
+    "agent_output_tokens": 7985,
+    "agent_time": 109.4262547492981,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 9
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/utils/timezone.py b/django/utils/timezone.py\nindex bb2b6b9594..77dac8d07a 100644\n--- a/django/utils/timezone.py\n+++ b/django/utils/timezone.py\n@@ -72,8 +72,26 @@ def get_current_timezone_name():\n \n \n def _get_timezone_name(timezone):\n-    \"\"\"Return the name of ``timezone``.\"\"\"\n-    return str(timezone)\n+    \"\"\"Return the name of ``timezone``.\n+\n+    Special-case time zones with names like 'Etc/GMT+X' or 'Etc/GMT-X' by\n+    returning a numeric offset (e.g. '+10' or '-10') to preserve the\n+    historical behavior where numeric offsets are used and later adjusted\n+    by DatabaseOperations._prepare_tzname_delta().\n+    \"\"\"\n+    name = str(timezone)\n+    # Handle POSIX-style 'Etc/GMT' names (their sign is the inverse of the\n+    # conventional GMT offset). Convert them to a simple numeric offset so\n+    # downstream code that expects signs like '+10' continues to work.\n+    import re\n+    m = re.match(r\"^Etc/GMT([+-])(\\d+)$\", name)\n+    if m:\n+        sign, digits = m.group(1), m.group(2)\n+        # Invert the sign to match legacy behavior of returning '+10' for\n+        # pytz.timezone('Etc/GMT-10'), etc.\n+        inverted = '+' if sign == '-' else '-'\n+        return inverted + digits\n+    return name\n \n # Timezone selection functions.\n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 10,
+    "agent_cost": 0.018882499999999997,
+    "agent_calls": 10,
+    "agent_input_tokens": 71874,
+    "agent_output_tokens": 7009,
+    "agent_time": 103.07543778419495,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 10
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/utils/timezone.py b/django/utils/timezone.py\nindex bb2b6b9594..c8ad2efc4c 100644\n--- a/django/utils/timezone.py\n+++ b/django/utils/timezone.py\n@@ -72,7 +72,39 @@ def get_current_timezone_name():\n \n \n def _get_timezone_name(timezone):\n-    \"\"\"Return the name of ``timezone``.\"\"\"\n+    \"\"\"Return the name of ``timezone``.\n+\n+    Special-case 'Etc/GMT...' zone identifiers (commonly produced by pytz\n+    and zoneinfo) and return a numeric offset like '+10' or '-05:30'.\n+    Historically Django returned offsets like '+10' for zones such as\n+    'Etc/GMT-10'. PostgreSQL backend logic expects a numeric offset (and\n+    flips the sign internally), so returning a plain 'Etc/GMT-10' would\n+    be incorrectly transformed to 'Etc/GMT+10'. To maintain the previous\n+    semantics, invert the sign for 'Etc/GMT' names and otherwise prefer\n+    explicit tzname() or str() values.\n+    \"\"\"\n+    # Prefer explicit zone attribute for pytz-like objects.\n+    zone = getattr(timezone, 'zone', None)\n+    if isinstance(zone, str) and zone.startswith('Etc/GMT'):\n+        suffix = zone[len('Etc/GMT'):]\n+        if suffix and suffix[0] in '+-':\n+            # Invert the sign to keep compatibility with historical behavior.\n+            sign = '-' if suffix[0] == '+' else '+'\n+            return sign + suffix[1:]\n+        return zone\n+    # Try tzname() which may already return a numeric offset like '+10'\n+    try:\n+        name = timezone.tzname(None)\n+    except Exception:\n+        name = None\n+    if isinstance(name, str):\n+        if name.startswith('Etc/GMT'):\n+            suffix = name[len('Etc/GMT'):]\n+            if suffix and suffix[0] in '+-':\n+                sign = '-' if suffix[0] == '+' else '+'\n+                return sign + suffix[1:]\n+        return name\n+    # Fallback to the string representation.\n     return str(timezone)\n \n # Timezone selection functions.\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 10,
+    "agent_cost": 0.013596550000000002,
+    "agent_calls": 10,
+    "agent_input_tokens": 66799,
+    "agent_output_tokens": 4770,
+    "agent_time": 75.82198715209961,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 10
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/utils/timezone.py b/django/utils/timezone.py\nindex bb2b6b9594..d0a09b814f 100644\n--- a/django/utils/timezone.py\n+++ b/django/utils/timezone.py\n@@ -7,6 +7,7 @@ from contextlib import ContextDecorator\n from datetime import datetime, timedelta, timezone, tzinfo\n \n import pytz\n+import re\n from asgiref.local import Local\n \n from django.conf import settings\n@@ -72,8 +73,18 @@ def get_current_timezone_name():\n \n \n def _get_timezone_name(timezone):\n-    \"\"\"Return the name of ``timezone``.\"\"\"\n-    return str(timezone)\n+    \"\"\"Return the name of ``timezone``.\n+\n+    For 'Etc/GMT\u00b1N' zone names, return a numeric offset with inverted sign\n+    to preserve historical behavior used in database queries.\n+    \"\"\"\n+    tzname = str(timezone)\n+    m = re.match(r\"Etc/GMT([+-])(\\d+)$\", tzname)\n+    if m:\n+        sign, hours = m.group(1), m.group(2)\n+        inv = '+' if sign == '-' else '-'\n+        return inv + hours\n+    return tzname\n \n # Timezone selection functions.\n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 16,
+    "agent_cost": 0.023807400000000003,
+    "agent_calls": 16,
+    "agent_input_tokens": 148772,
+    "agent_output_tokens": 8312,
+    "agent_time": 149.8813395500183,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 16
+  }
+]

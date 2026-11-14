@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/migrations/autodetector.py b/django/db/migrations/autodetector.py\nindex 30616c0172..007f04eb4f 100644\n--- a/django/db/migrations/autodetector.py\n+++ b/django/db/migrations/autodetector.py\n@@ -162,10 +162,13 @@ class MigrationAutodetector:\n         # Prepare lists of fields and generate through model map\n         self._prepare_field_lists()\n         self._generate_through_model_map()\n-\n-        # Generate non-rename model operations\n+        # Generate non-rename model operations.\n+        # Note: generate_removed_fields must run before creating new models\n+        # to avoid local/base field name clashes when a field is moved onto\n+        # a newly created subclass (see #21890-like issues). We therefore\n+        # generate deletions first, then removed fields, and only then\n+        # create new models.\n         self.generate_deleted_models()\n-        self.generate_created_models()\n         self.generate_deleted_proxies()\n         self.generate_created_proxies()\n         self.generate_altered_options()\n@@ -179,9 +182,14 @@ class MigrationAutodetector:\n         # Generate index removal operations before field is removed\n         self.generate_removed_constraints()\n         self.generate_removed_indexes()\n-        # Generate field operations\n+        # Generate field operations. Ensure removed fields are generated\n+        # before created models to prevent clashes when fields are moved to\n+        # newly created subclasses.\n         self.generate_renamed_fields()\n         self.generate_removed_fields()\n+        # After removed fields, create any new models that may rely on the\n+        # absence of those fields on base classes.\n+        self.generate_created_models()\n         self.generate_added_fields()\n         self.generate_altered_fields()\n         self.generate_altered_unique_together()\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 9,
+    "agent_cost": 0.009118000000000001,
+    "agent_calls": 9,
+    "agent_input_tokens": 44888,
+    "agent_output_tokens": 3052,
+    "agent_time": 55.48462438583374,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 9
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/migrations/autodetector.py b/django/db/migrations/autodetector.py\nindex 30616c0172..7459cf3321 100644\n--- a/django/db/migrations/autodetector.py\n+++ b/django/db/migrations/autodetector.py\n@@ -572,6 +572,15 @@ class MigrationAutodetector:\n                     True\n                 ))\n             # Generate creation operation\n+            # If any of the fields we're creating were removed from another model,\n+            # depend on their removal so the RemoveField runs first.\n+            removed_field_keys = self.old_field_keys - self.new_field_keys\n+            # model_state.fields is an ordered mapping of field name -> field\n+            created_field_names = [name for name, _ in model_state.fields.items() if name not in related_fields]\n+            for rem_app_label, rem_model_name, rem_field_name in removed_field_keys:\n+                if rem_field_name in created_field_names:\n+                    dependencies.append((rem_app_label, rem_model_name, rem_field_name, False))\n+\n             self.add_operation(\n                 app_label,\n                 operations.CreateModel(\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 21,
+    "agent_cost": 0.03173085,
+    "agent_calls": 21,
+    "agent_input_tokens": 262229,
+    "agent_output_tokens": 9914,
+    "agent_time": 190.30911540985107,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 21
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/migrations/autodetector.py b/django/db/migrations/autodetector.py\nindex 30616c0172..619a1c00da 100644\n--- a/django/db/migrations/autodetector.py\n+++ b/django/db/migrations/autodetector.py\n@@ -571,6 +571,16 @@ class MigrationAutodetector:\n                     None,\n                     True\n                 ))\n+            # Also depend on the removal of any fields in other models with the same\n+            # name as fields on this model to avoid clashes when moving a field\n+            # from a base model to a subclass in the same migration.\n+            for name, _field in model_state.fields.items():\n+                if name in related_fields:\n+                    continue\n+                for (a, old_model_name, field_name) in self.old_field_keys:\n+                    if a == app_label and field_name == name and old_model_name.lower() != model_name.lower():\n+                        dependencies.append((app_label, old_model_name, name, False))\n+\n             # Generate creation operation\n             self.add_operation(\n                 app_label,\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 11,
+    "agent_cost": 0.01801695,
+    "agent_calls": 11,
+    "agent_input_tokens": 120839,
+    "agent_output_tokens": 5654,
+    "agent_time": 90.97101330757141,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 11
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/db/migrations/autodetector.py b/django/db/migrations/autodetector.py\nindex 30616c0172..0d37c41d9f 100644\n--- a/django/db/migrations/autodetector.py\n+++ b/django/db/migrations/autodetector.py\n@@ -352,7 +352,21 @@ class MigrationAutodetector:\n                             if self.check_dependency(op2, dep):\n                                 dependency_graph[op].add(op2)\n \n-            # we use a stable sort for deterministic tests & general behavior\n+            # Ensure field removals happen before creating models that define the same fields\n+                # (this handles moving a field onto a newly-created subclass in the same migration).\n+                for op in ops:\n+                    if isinstance(op, operations.CreateModel):\n+                        created_field_names = {name.lower() for name, _ in getattr(op, \"fields\", [])}\n+                        for rem_op in ops:\n+                            if (\n+                                isinstance(rem_op, operations.RemoveField) and\n+                                rem_op.name_lower in created_field_names and\n+                                rem_op.model_name_lower != op.name_lower\n+                            ):\n+                                # Make the CreateModel depend on the RemoveField so the base class\n+                                # has the field removed before the subclass is created with the same name.\n+                                dependency_graph[op].add(rem_op)\n+# we use a stable sort for deterministic tests & general behavior\n             self.generated_operations[app_label] = stable_topological_sort(ops, dependency_graph)\n \n     def _optimize_migrations(self):\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 19,
+    "agent_cost": 0.02759895,
+    "agent_calls": 19,
+    "agent_input_tokens": 207335,
+    "agent_output_tokens": 7337,
+    "agent_time": 124.59421992301941,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 19
+  }
+]

@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/astropy/wcs/wcsapi/wrappers/sliced_wcs.py b/astropy/wcs/wcsapi/wrappers/sliced_wcs.py\nindex d7605b078..1570af9e3 100644\n--- a/astropy/wcs/wcsapi/wrappers/sliced_wcs.py\n+++ b/astropy/wcs/wcsapi/wrappers/sliced_wcs.py\n@@ -244,6 +244,27 @@ class SlicedLowLevelWCS(BaseWCSWrapper):\n \n     def world_to_pixel_values(self, *world_arrays):\n         world_arrays = tuple(map(np.asanyarray, world_arrays))\n+\n+        # Compute world values corresponding to pixel dimensions that were sliced to\n+        # integers (i.e. dropped pixel dimensions). For any dropped world dimensions\n+        # (those that do not depend on kept pixel axes) the world coordinate is\n+        # fully determined by these fixed pixel indices. We therefore compute the\n+        # world coordinates at the fixed pixel locations and use those as the\n+        # values for the dropped world axes instead of an arbitrary placeholder.\n+        pixel_fixed = []\n+        for ipix in range(self._wcs.pixel_n_dim):\n+            if isinstance(self._slices_pixel[ipix], numbers.Integral):\n+                pixel_fixed.append(self._slices_pixel[ipix])\n+            else:\n+                # value does not matter for computing dropped world axes since\n+                # dropped world axes do not depend on kept pixels; use 0.\n+                pixel_fixed.append(0)\n+\n+        world_at_fixed = self._wcs.pixel_to_world_values(*pixel_fixed)\n+        # Normalize to tuple for consistent indexing\n+        if self._wcs.world_n_dim == 1:\n+            world_at_fixed = (world_at_fixed,)\n+\n         world_arrays_new = []\n         iworld_curr = -1\n         for iworld in range(self._wcs.world_n_dim):\n@@ -251,7 +272,8 @@ class SlicedLowLevelWCS(BaseWCSWrapper):\n                 iworld_curr += 1\n                 world_arrays_new.append(world_arrays[iworld_curr])\n             else:\n-                world_arrays_new.append(1.)\n+                # Use the world coordinate corresponding to the fixed pixel index\n+                world_arrays_new.append(world_at_fixed[iworld])\n \n         world_arrays_new = np.broadcast_arrays(*world_arrays_new)\n         pixel_arrays = list(self._wcs.world_to_pixel_values(*world_arrays_new))\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 10,
+    "agent_cost": 0.0184822,
+    "agent_calls": 10,
+    "agent_input_tokens": 81140,
+    "agent_output_tokens": 6745,
+    "agent_time": 96.38889408111572,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 10
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/astropy/wcs/wcsapi/wrappers/sliced_wcs.py b/astropy/wcs/wcsapi/wrappers/sliced_wcs.py\nindex d7605b078..6d302d5ee 100644\n--- a/astropy/wcs/wcsapi/wrappers/sliced_wcs.py\n+++ b/astropy/wcs/wcsapi/wrappers/sliced_wcs.py\n@@ -244,6 +244,9 @@ class SlicedLowLevelWCS(BaseWCSWrapper):\n \n     def world_to_pixel_values(self, *world_arrays):\n         world_arrays = tuple(map(np.asanyarray, world_arrays))\n+        # For world dimensions dropped by slicing, use the world coordinate values\n+        # corresponding to the first pixel of the kept pixel dimensions.\n+        world_coords_slice = self._pixel_to_world_values_all(*[0]*len(self._pixel_keep))\n         world_arrays_new = []\n         iworld_curr = -1\n         for iworld in range(self._wcs.world_n_dim):\n@@ -251,7 +254,7 @@ class SlicedLowLevelWCS(BaseWCSWrapper):\n                 iworld_curr += 1\n                 world_arrays_new.append(world_arrays[iworld_curr])\n             else:\n-                world_arrays_new.append(1.)\n+                world_arrays_new.append(world_coords_slice[iworld])\n \n         world_arrays_new = np.broadcast_arrays(*world_arrays_new)\n         pixel_arrays = list(self._wcs.world_to_pixel_values(*world_arrays_new))\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 11,
+    "agent_cost": 0.028174150000000005,
+    "agent_calls": 11,
+    "agent_input_tokens": 107999,
+    "agent_output_tokens": 10912,
+    "agent_time": 174.37756323814392,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 11
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/astropy/wcs/wcsapi/wrappers/sliced_wcs.py b/astropy/wcs/wcsapi/wrappers/sliced_wcs.py\nindex d7605b078..0a9c6d31d 100644\n--- a/astropy/wcs/wcsapi/wrappers/sliced_wcs.py\n+++ b/astropy/wcs/wcsapi/wrappers/sliced_wcs.py\n@@ -251,7 +251,23 @@ class SlicedLowLevelWCS(BaseWCSWrapper):\n                 iworld_curr += 1\n                 world_arrays_new.append(world_arrays[iworld_curr])\n             else:\n-                world_arrays_new.append(1.)\n+                # For dropped world dimensions, use the world coordinate corresponding\n+                # to the fixed pixel slice in the underlying WCS. Cache the result\n+                # to avoid recomputing for multiple calls.\n+                if not hasattr(self, '_dropped_world_values'):\n+                    # Build pixel arrays of zeros for kept pixel axes so that\n+                    # _pixel_to_world_values_all returns the world coordinates\n+                    # at the fixed (sliced) pixel positions for the dropped dims.\n+                    try:\n+                        self._dropped_world_values = self._pixel_to_world_values_all(\n+                            *[0]*len(self._pixel_keep))\n+                    except Exception:\n+                        self._dropped_world_values = None\n+                if self._dropped_world_values is None:\n+                    # Fallback to previous behaviour if we cannot compute the value.\n+                    world_arrays_new.append(1.)\n+                else:\n+                    world_arrays_new.append(self._dropped_world_values[iworld])\n \n         world_arrays_new = np.broadcast_arrays(*world_arrays_new)\n         pixel_arrays = list(self._wcs.world_to_pixel_values(*world_arrays_new))\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 9,
+    "agent_cost": 0.0175248,
+    "agent_calls": 9,
+    "agent_input_tokens": 76184,
+    "agent_output_tokens": 6569,
+    "agent_time": 128.8933389186859,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 9
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/astropy/wcs/wcsapi/wrappers/sliced_wcs.py b/astropy/wcs/wcsapi/wrappers/sliced_wcs.py\nindex d7605b078..09126a495 100644\n--- a/astropy/wcs/wcsapi/wrappers/sliced_wcs.py\n+++ b/astropy/wcs/wcsapi/wrappers/sliced_wcs.py\n@@ -244,6 +244,16 @@ class SlicedLowLevelWCS(BaseWCSWrapper):\n \n     def world_to_pixel_values(self, *world_arrays):\n         world_arrays = tuple(map(np.asanyarray, world_arrays))\n+\n+        # Construct default world values for dropped world dimensions by\n+        # evaluating the underlying WCS at the fixed pixel positions implied\n+        # by the slice (using zeros for the remaining kept pixel axes).\n+        try:\n+            default_worlds = self._pixel_to_world_values_all(*[0] * len(self._pixel_keep))\n+        except Exception:\n+            # Fallback to 1. for compatibility if underlying WCS cannot be evaluated\n+            default_worlds = None\n+\n         world_arrays_new = []\n         iworld_curr = -1\n         for iworld in range(self._wcs.world_n_dim):\n@@ -251,7 +261,17 @@ class SlicedLowLevelWCS(BaseWCSWrapper):\n                 iworld_curr += 1\n                 world_arrays_new.append(world_arrays[iworld_curr])\n             else:\n-                world_arrays_new.append(1.)\n+                # Use the default world value for this dropped world axis if available,\n+                # otherwise fall back to 1. (legacy behavior).\n+                if default_worlds is None:\n+                    world_arrays_new.append(1.)\n+                else:\n+                    # default_worlds may be an ndarray for single-dimension; handle that.\n+                    try:\n+                        world_val = default_worlds[iworld]\n+                    except Exception:\n+                        world_val = default_worlds\n+                    world_arrays_new.append(world_val)\n \n         world_arrays_new = np.broadcast_arrays(*world_arrays_new)\n         pixel_arrays = list(self._wcs.world_to_pixel_values(*world_arrays_new))\n@@ -268,6 +288,7 @@ class SlicedLowLevelWCS(BaseWCSWrapper):\n             pixel = pixel[0]\n         return pixel\n \n+\n     @property\n     def world_axis_object_components(self):\n         return [self._wcs.world_axis_object_components[idx] for idx in self._world_keep]\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 14,
+    "agent_cost": 0.0237875,
+    "agent_calls": 14,
+    "agent_input_tokens": 150822,
+    "agent_output_tokens": 8089,
+    "agent_time": 119.99242949485779,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 14
+  }
+]

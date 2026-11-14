@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/models/expressions.py b/django/db/models/expressions.py\nindex d913658291..3b4fcaa45b 100644\n--- a/django/db/models/expressions.py\n+++ b/django/db/models/expressions.py\n@@ -441,6 +441,29 @@ class CombinedExpression(SQLiteNumericMixin, Expression):\n \n     def set_source_expressions(self, exprs):\n         self.lhs, self.rhs = exprs\n+    def _resolve_output_field(self):\n+        # Special-case subtraction of two temporal fields -> DurationField.\n+        # This allows expressions like (DateTime - DateTime) + Duration to\n+        # work without requiring an ExpressionWrapper.\n+        try:\n+            lhs_field = self.lhs._output_field_or_none\n+        except Exception:\n+            lhs_field = None\n+        try:\n+            rhs_field = self.rhs._output_field_or_none\n+        except Exception:\n+            rhs_field = None\n+        datetime_internal_types = {'DateField', 'DateTimeField', 'TimeField'}\n+        if self.connector == self.SUB and lhs_field is not None and rhs_field is not None:\n+            try:\n+                lhs_type = lhs_field.get_internal_type()\n+                rhs_type = rhs_field.get_internal_type()\n+            except Exception:\n+                lhs_type = rhs_type = None\n+            if lhs_type in datetime_internal_types and lhs_type == rhs_type:\n+                return fields.DurationField()\n+        return super()._resolve_output_field()\n+\n \n     def as_sql(self, compiler, connection):\n         try:\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 17,
+    "agent_cost": 0.029519950000000003,
+    "agent_calls": 17,
+    "agent_input_tokens": 187723,
+    "agent_output_tokens": 10173,
+    "agent_time": 144.54380249977112,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 17
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/models/expressions.py b/django/db/models/expressions.py\nindex d913658291..ac897df8dc 100644\n--- a/django/db/models/expressions.py\n+++ b/django/db/models/expressions.py\n@@ -298,9 +298,27 @@ class BaseExpression:\n         If all sources are None, then an error is raised higher up the stack in\n         the output_field property.\n         \"\"\"\n-        sources_iter = (source for source in self.get_source_fields() if source is not None)\n-        for output_field in sources_iter:\n-            for source in sources_iter:\n+        # Build a concrete list of source fields (exclude None)\n+        sources = [source for source in self.get_source_fields() if source is not None]\n+\n+        # Special-case temporal subtraction: when subtracting two values of the\n+        # same temporal type (DateField/DateTimeField/TimeField) the result is\n+        # a DurationField.\n+        datetime_field_names = {'DateField', 'DateTimeField', 'TimeField'}\n+        connector = getattr(self, 'connector', None)\n+        sub_symbol = getattr(self, 'SUB', None)\n+        if connector == sub_symbol and len(sources) >= 2:\n+            try:\n+                lhs_type = sources[0].get_internal_type()\n+                rhs_type = sources[1].get_internal_type()\n+            except Exception:\n+                lhs_type = rhs_type = None\n+            if lhs_type in datetime_field_names and lhs_type == rhs_type:\n+                return fields.DurationField()\n+\n+        # Fall back to previous behaviour: ensure all sources are the same type.\n+        for i, output_field in enumerate(sources):\n+            for source in sources[i+1:]:\n                 if not isinstance(output_field, source.__class__):\n                     raise FieldError(\n                         'Expression contains mixed types: %s, %s. You must '\n@@ -1358,4 +1376,4 @@ class ValueRange(WindowFrame):\n     frame_type = 'RANGE'\n \n     def window_frame_start_end(self, connection, start, end):\n-        return connection.ops.window_frame_range_start_end(start, end)\n+        return connection.ops.window_frame_range_start_end(start, end)\n\\ No newline at end of file\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 25,
+    "agent_cost": 0.04954244999999999,
+    "agent_calls": 25,
+    "agent_input_tokens": 280373,
+    "agent_output_tokens": 18755,
+    "agent_time": 286.76861929893494,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 25
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/models/expressions.py b/django/db/models/expressions.py\nindex d913658291..4653311fde 100644\n--- a/django/db/models/expressions.py\n+++ b/django/db/models/expressions.py\n@@ -424,6 +424,29 @@ class Expression(BaseExpression, Combinable):\n \n class CombinedExpression(SQLiteNumericMixin, Expression):\n \n+    def _resolve_output_field(self):\n+        \"\"\"\n+        Special-case resolution for combined expressions. Subtraction of two\n+        temporal fields (DateField, DateTimeField, TimeField) should yield\n+        a DurationField. For other cases, defer to the base implementation.\n+        \"\"\"\n+        try:\n+            lhs_field = self.lhs._output_field_or_none\n+            rhs_field = self.rhs._output_field_or_none\n+        except Exception:\n+            return super()._resolve_output_field()\n+        if lhs_field is not None and rhs_field is not None:\n+            datetime_fields = {'DateField', 'DateTimeField', 'TimeField'}\n+            try:\n+                lhs_type = lhs_field.get_internal_type()\n+                rhs_type = rhs_field.get_internal_type()\n+            except Exception:\n+                return super()._resolve_output_field()\n+            if self.connector == self.SUB and lhs_type in datetime_fields and lhs_type == rhs_type:\n+                return fields.DurationField()\n+        return super()._resolve_output_field()\n+\n+\n     def __init__(self, lhs, connector, rhs, output_field=None):\n         super().__init__(output_field=output_field)\n         self.connector = connector\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 13,
+    "agent_cost": 0.022679900000000003,
+    "agent_calls": 13,
+    "agent_input_tokens": 112910,
+    "agent_output_tokens": 8271,
+    "agent_time": 113.23797011375427,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 13
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/db/models/expressions.py b/django/db/models/expressions.py\nindex d913658291..5a6aa1a59d 100644\n--- a/django/db/models/expressions.py\n+++ b/django/db/models/expressions.py\n@@ -190,6 +190,16 @@ class BaseExpression:\n                 F(arg) if isinstance(arg, str) else Value(arg)\n             ) for arg in expressions\n         ]\n+        if connector == self.SUB:\n+            lhs_output = getattr(self.lhs, '_output_field_or_none', None)\n+            rhs_output = getattr(self.rhs, '_output_field_or_none', None)\n+            datetime_field_classes = (fields.DateField, fields.DateTimeField, fields.TimeField)\n+            if lhs_output is not None and rhs_output is not None:\n+                # If both sides are datetime-like and of the same specific class,\n+                # the result is a duration.\n+                if isinstance(lhs_output, datetime_field_classes) and lhs_output.__class__ is rhs_output.__class__:\n+                    return fields.DurationField()\n+        return super()._resolve_output_field()\n \n     def as_sql(self, compiler, connection):\n         \"\"\"\n@@ -442,6 +452,35 @@ class CombinedExpression(SQLiteNumericMixin, Expression):\n     def set_source_expressions(self, exprs):\n         self.lhs, self.rhs = exprs\n \n+\n+    def _resolve_output_field(self):\n+        \"\"\"Resolve output field for combined expressions.\n+\n+        Special-case temporal subtraction: subtracting two date/time fields\n+        (DateField/DateTimeField/TimeField of the same concrete class) yields\n+        a DurationField, so users don't need to wrap the expression in an\n+        ExpressionWrapper just to set the output_field.\n+        \"\"\"\n+        # Only meaningful on binary combined expressions.\n+        try:\n+            connector = self.connector\n+        except Exception:\n+            return super()._resolve_output_field()\n+        if connector == self.SUB:\n+            try:\n+                lhs_field = self.lhs._output_field_or_none\n+            except Exception:\n+                lhs_field = None\n+            try:\n+                rhs_field = self.rhs._output_field_or_none\n+            except Exception:\n+                rhs_field = None\n+            datetime_field_classes = (fields.DateField, fields.DateTimeField, fields.TimeField)\n+            if lhs_field is not None and rhs_field is not None:\n+                if isinstance(lhs_field, datetime_field_classes) and lhs_field.__class__ is rhs_field.__class__:\n+                    return fields.DurationField()\n+        return super()._resolve_output_field()\n+\n     def as_sql(self, compiler, connection):\n         try:\n             lhs_type = self.lhs.output_field.get_internal_type()\ndiff --git a/test_settings.py b/test_settings.py\nnew file mode 100644\nindex 0000000000..1ffa17994c\n--- /dev/null\n+++ b/test_settings.py\n@@ -0,0 +1,3 @@\n+SECRET_KEY='x'\n+INSTALLED_APPS=[]\n+DATABASES={'default':{'ENGINE':'django.db.backends.sqlite3','NAME':':memory:'}}\ndiff --git a/tests/test_expressions_app/__init__.py b/tests/test_expressions_app/__init__.py\nnew file mode 100644\nindex 0000000000..e69de29bb2\ndiff --git a/tests/test_expressions_app/models.py b/tests/test_expressions_app/models.py\nnew file mode 100644\nindex 0000000000..5ff1196811\n--- /dev/null\n+++ b/tests/test_expressions_app/models.py\n@@ -0,0 +1,4 @@\n+from django.db import models\n+class Experiment(models.Model):\n+    start = models.DateTimeField()\n+    end = models.DateTimeField()\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 17,
+    "agent_cost": 0.0375564,
+    "agent_calls": 17,
+    "agent_input_tokens": 173384,
+    "agent_output_tokens": 14414,
+    "agent_time": 192.5737340450287,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 17
+  }
+]

@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/pylint/lint/expand_modules.py b/pylint/lint/expand_modules.py\nindex 5cacc037..c78f30cb 100755\n--- a/pylint/lint/expand_modules.py\n+++ b/pylint/lint/expand_modules.py\n@@ -53,11 +53,33 @@ def _is_ignored_file(\n     ignore_list_paths_re: list[Pattern[str]],\n ) -> bool:\n     basename = os.path.basename(element)\n-    return (\n-        basename in ignore_list\n-        or _is_in_ignore_list_re(basename, ignore_list_re)\n-        or _is_in_ignore_list_re(element, ignore_list_paths_re)\n-    )\n+    if basename in ignore_list or _is_in_ignore_list_re(basename, ignore_list_re):\n+        return True\n+\n+    # Try matching against several path representations to ensure patterns\n+    # provided relative to the project root (or using posix/windows separators)\n+    # are respected when walking absolute paths during recursive discovery.\n+    candidates = [element]\n+    try:\n+        rel = os.path.relpath(element)\n+        if rel not in candidates:\n+            candidates.append(rel)\n+    except Exception:\n+        pass\n+\n+    for cand in candidates:\n+        if _is_in_ignore_list_re(cand, ignore_list_paths_re):\n+            return True\n+        # Try normalized variants with forward/back slashes to match patterns\n+        # compiled for either Windows or Posix paths.\n+        alt = cand.replace(os.sep, \"/\")\n+        if alt != cand and _is_in_ignore_list_re(alt, ignore_list_paths_re):\n+            return True\n+        alt2 = cand.replace(os.sep, \"\\\\\")\n+        if alt2 != cand and _is_in_ignore_list_re(alt2, ignore_list_paths_re):\n+            return True\n+\n+    return False\n \n \n def expand_modules(\n",
+    "status": "ok",
+    "resolved": null,
+    "steps": 22,
+    "agent_cost": 0.033984900000000005,
+    "agent_calls": 22,
+    "agent_input_tokens": 474882,
+    "agent_output_tokens": 7269,
+    "agent_time": 137.70110154151917,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 22
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/pylint/lint/expand_modules.py b/pylint/lint/expand_modules.py\nindex 5cacc037..c93a458e 100755\n--- a/pylint/lint/expand_modules.py\n+++ b/pylint/lint/expand_modules.py\n@@ -8,6 +8,7 @@ import os\n import sys\n from collections.abc import Sequence\n from re import Pattern\n+import re\n \n from astroid import modutils\n \n@@ -42,9 +43,24 @@ def get_python_path(filepath: str) -> str:\n \n \n def _is_in_ignore_list_re(element: str, ignore_list_re: list[Pattern[str]]) -> bool:\n-    \"\"\"Determines if the element is matched in a regex ignore-list.\"\"\"\n-    return any(file_pattern.match(element) for file_pattern in ignore_list_re)\n+    \"\"\"Determines if the element is matched in a regex ignore-list.\n \n+    Accepts either compiled regex patterns or plain string patterns (which will be\n+    compiled on the fly). Invalid regex patterns are ignored.\n+    \"\"\"\n+    for file_pattern in ignore_list_re:\n+        # allow configuration to provide either compiled patterns or plain strings\n+        if isinstance(file_pattern, str):\n+            try:\n+                pattern = re.compile(file_pattern)\n+            except re.error:\n+                # if the pattern is invalid, skip it\n+                continue\n+        else:\n+            pattern = file_pattern\n+        if pattern.match(element):\n+            return True\n+    return False\n \n def _is_ignored_file(\n     element: str,\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 30,
+    "agent_cost": 0.07931595,
+    "agent_calls": 30,
+    "agent_input_tokens": 840555,
+    "agent_output_tokens": 18843,
+    "agent_time": 271.972056388855,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 30
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/pylint/lint/expand_modules.py b/pylint/lint/expand_modules.py\nindex 5cacc037..49245be9 100755\n--- a/pylint/lint/expand_modules.py\n+++ b/pylint/lint/expand_modules.py\n@@ -53,10 +53,18 @@ def _is_ignored_file(\n     ignore_list_paths_re: list[Pattern[str]],\n ) -> bool:\n     basename = os.path.basename(element)\n+    # Some ignore-paths patterns may expect a trailing separator (e.g. \"^src/gen/.*$\")\n+    # which wouldn't match the directory path without a trailing slash (\"src/gen\").\n+    # To handle that case, also test the path with a trailing separator.\n+    try:\n+        element_with_sep = element + os.sep\n+    except Exception:\n+        element_with_sep = element\n     return (\n         basename in ignore_list\n         or _is_in_ignore_list_re(basename, ignore_list_re)\n         or _is_in_ignore_list_re(element, ignore_list_paths_re)\n+        or _is_in_ignore_list_re(element_with_sep, ignore_list_paths_re)\n     )\n \n \n",
+    "status": "ok",
+    "resolved": null,
+    "steps": 27,
+    "agent_cost": 0.05345694999999999,
+    "agent_calls": 27,
+    "agent_input_tokens": 598455,
+    "agent_output_tokens": 16232,
+    "agent_time": 301.9183065891266,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 27
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/pylint/lint/pylinter.py b/pylint/lint/pylinter.py\nindex e2bbf061..b559ff81 100755\n--- a/pylint/lint/pylinter.py\n+++ b/pylint/lint/pylinter.py\n@@ -601,7 +601,7 @@ class PyLinter(\n                         root,\n                         self.config.ignore,\n                         self.config.ignore_patterns,\n-                        self.config.ignore_paths,\n+                        getattr(self, \"_ignore_paths\", self.config.ignore_paths),\n                     ):\n                         skip_subtrees.append(root)\n                         continue\n",
+    "status": "ok",
+    "resolved": null,
+    "steps": 20,
+    "agent_cost": 0.03903614999999999,
+    "agent_calls": 20,
+    "agent_input_tokens": 446919,
+    "agent_output_tokens": 10050,
+    "agent_time": 145.50138545036316,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 20
+  }
+]

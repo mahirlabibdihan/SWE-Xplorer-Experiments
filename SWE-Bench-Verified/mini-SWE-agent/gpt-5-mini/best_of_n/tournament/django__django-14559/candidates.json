@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/db/models/query.py b/django/db/models/query.py\nindex 387deca527..04d4f0e399 100644\n--- a/django/db/models/query.py\n+++ b/django/db/models/query.py\n@@ -541,7 +541,7 @@ class QuerySet:\n         if any(f.primary_key for f in fields):\n             raise ValueError('bulk_update() cannot be used with primary key fields.')\n         if not objs:\n-            return\n+            return 0\n         # PK is used twice in the resulting update query, once in the filter\n         # and once in the WHEN. Each field will also have one CAST.\n         max_batch_size = connections[self.db].ops.bulk_batch_size(['pk', 'pk'] + fields, objs)\n@@ -564,9 +564,12 @@ class QuerySet:\n                 update_kwargs[field.attname] = case_statement\n             updates.append(([obj.pk for obj in batch_objs], update_kwargs))\n         with transaction.atomic(using=self.db, savepoint=False):\n-            for pks, update_kwargs in updates:\n-                self.filter(pk__in=pks).update(**update_kwargs)\n-    bulk_update.alters_data = True\n+                total = 0\n+                for pks, update_kwargs in updates:\n+                    rows = self.filter(pk__in=pks).update(**update_kwargs)\n+                    total += rows\n+                return total\n+bulk_update.alters_data = True\n \n     def get_or_create(self, defaults=None, **kwargs):\n         \"\"\"\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 20,
+    "agent_cost": 0.0236927,
+    "agent_calls": 20,
+    "agent_input_tokens": 219646,
+    "agent_output_tokens": 6797,
+    "agent_time": 117.98521208763123,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 20
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/db/models/query.py b/django/db/models/query.py\nindex 387deca527..d670184d82 100644\n--- a/django/db/models/query.py\n+++ b/django/db/models/query.py\n@@ -525,47 +525,97 @@ class QuerySet:\n         return objs\n \n     def bulk_update(self, objs, fields, batch_size=None):\n+\n         \"\"\"\n+\n         Update the given fields in each of the given objects in the database.\n+\n         \"\"\"\n+\n         if batch_size is not None and batch_size < 0:\n+\n             raise ValueError('Batch size must be a positive integer.')\n+\n         if not fields:\n+\n             raise ValueError('Field names must be given to bulk_update().')\n+\n         objs = tuple(objs)\n+\n         if any(obj.pk is None for obj in objs):\n+\n             raise ValueError('All bulk_update() objects must have a primary key set.')\n+\n         fields = [self.model._meta.get_field(name) for name in fields]\n+\n         if any(not f.concrete or f.many_to_many for f in fields):\n+\n             raise ValueError('bulk_update() can only be used with concrete fields.')\n+\n         if any(f.primary_key for f in fields):\n+\n             raise ValueError('bulk_update() cannot be used with primary key fields.')\n+\n         if not objs:\n-            return\n+\n+            return 0\n+\n         # PK is used twice in the resulting update query, once in the filter\n+\n         # and once in the WHEN. Each field will also have one CAST.\n+\n         max_batch_size = connections[self.db].ops.bulk_batch_size(['pk', 'pk'] + fields, objs)\n+\n         batch_size = min(batch_size, max_batch_size) if batch_size else max_batch_size\n+\n         requires_casting = connections[self.db].features.requires_casted_case_in_updates\n+\n         batches = (objs[i:i + batch_size] for i in range(0, len(objs), batch_size))\n+\n         updates = []\n+\n         for batch_objs in batches:\n+\n             update_kwargs = {}\n+\n             for field in fields:\n+\n                 when_statements = []\n+\n                 for obj in batch_objs:\n+\n                     attr = getattr(obj, field.attname)\n+\n                     if not isinstance(attr, Expression):\n+\n                         attr = Value(attr, output_field=field)\n+\n                     when_statements.append(When(pk=obj.pk, then=attr))\n+\n                 case_statement = Case(*when_statements, output_field=field)\n+\n                 if requires_casting:\n+\n                     case_statement = Cast(case_statement, output_field=field)\n+\n                 update_kwargs[field.attname] = case_statement\n+\n             updates.append(([obj.pk for obj in batch_objs], update_kwargs))\n+\n+        total = 0\n+\n         with transaction.atomic(using=self.db, savepoint=False):\n+\n             for pks, update_kwargs in updates:\n-                self.filter(pk__in=pks).update(**update_kwargs)\n+\n+                rows = self.filter(pk__in=pks).update(**update_kwargs)\n+\n+                total += rows\n+\n+        self._result_cache = None\n+\n+        return total\n+\n     bulk_update.alters_data = True\n \n     def get_or_create(self, defaults=None, **kwargs):\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 15,
+    "agent_cost": 0.028465550000000003,
+    "agent_calls": 15,
+    "agent_input_tokens": 144667,
+    "agent_output_tokens": 10247,
+    "agent_time": 230.5644805431366,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 15
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/db/models/query.py b/django/db/models/query.py\nindex 387deca527..3bb73b9eea 100644\n--- a/django/db/models/query.py\n+++ b/django/db/models/query.py\n@@ -541,7 +541,7 @@ class QuerySet:\n         if any(f.primary_key for f in fields):\n             raise ValueError('bulk_update() cannot be used with primary key fields.')\n         if not objs:\n-            return\n+            return 0\n         # PK is used twice in the resulting update query, once in the filter\n         # and once in the WHEN. Each field will also have one CAST.\n         max_batch_size = connections[self.db].ops.bulk_batch_size(['pk', 'pk'] + fields, objs)\n@@ -564,8 +564,10 @@ class QuerySet:\n                 update_kwargs[field.attname] = case_statement\n             updates.append(([obj.pk for obj in batch_objs], update_kwargs))\n         with transaction.atomic(using=self.db, savepoint=False):\n+            total = 0\n             for pks, update_kwargs in updates:\n-                self.filter(pk__in=pks).update(**update_kwargs)\n+                total += self.filter(pk__in=pks).update(**update_kwargs)\n+            return total\n     bulk_update.alters_data = True\n \n     def get_or_create(self, defaults=None, **kwargs):\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 10,
+    "agent_cost": 0.00986155,
+    "agent_calls": 10,
+    "agent_input_tokens": 59427,
+    "agent_output_tokens": 2816,
+    "agent_time": 54.7498414516449,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 10
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/db/models/query.py b/django/db/models/query.py\nindex 387deca527..3bb73b9eea 100644\n--- a/django/db/models/query.py\n+++ b/django/db/models/query.py\n@@ -541,7 +541,7 @@ class QuerySet:\n         if any(f.primary_key for f in fields):\n             raise ValueError('bulk_update() cannot be used with primary key fields.')\n         if not objs:\n-            return\n+            return 0\n         # PK is used twice in the resulting update query, once in the filter\n         # and once in the WHEN. Each field will also have one CAST.\n         max_batch_size = connections[self.db].ops.bulk_batch_size(['pk', 'pk'] + fields, objs)\n@@ -564,8 +564,10 @@ class QuerySet:\n                 update_kwargs[field.attname] = case_statement\n             updates.append(([obj.pk for obj in batch_objs], update_kwargs))\n         with transaction.atomic(using=self.db, savepoint=False):\n+            total = 0\n             for pks, update_kwargs in updates:\n-                self.filter(pk__in=pks).update(**update_kwargs)\n+                total += self.filter(pk__in=pks).update(**update_kwargs)\n+            return total\n     bulk_update.alters_data = True\n \n     def get_or_create(self, defaults=None, **kwargs):\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 11,
+    "agent_cost": 0.01252565,
+    "agent_calls": 11,
+    "agent_input_tokens": 67501,
+    "agent_output_tokens": 4190,
+    "agent_time": 92.2997899055481,
+    "exit_status": "Submitted",
+    "dup_of": "bon_r3",
+    "n_traj_steps": 11
+  }
+]

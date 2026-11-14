@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/src/_pytest/mark/expression.py b/src/_pytest/mark/expression.py\nindex 04c73411a..cbb464f54 100644\n--- a/src/_pytest/mark/expression.py\n+++ b/src/_pytest/mark/expression.py\n@@ -32,6 +32,12 @@ from _pytest.compat import TYPE_CHECKING\n if TYPE_CHECKING:\n     from typing import NoReturn\n \n+def _const(value):\n+    # ast.Constant exists on Python 3.8+; fall back to NameConstant on older versions\n+    if hasattr(ast, 'Constant'):\n+        return ast.Constant(value)\n+    return ast.NameConstant(value)\n+\n \n __all__ = [\n     \"Expression\",\n@@ -129,7 +135,7 @@ class Scanner:\n \n def expression(s: Scanner) -> ast.Expression:\n     if s.accept(TokenType.EOF):\n-        ret = ast.NameConstant(False)  # type: ast.expr\n+        ret = _const(False)  # type: ast.expr\n     else:\n         ret = expr(s)\n         s.accept(TokenType.EOF, reject=True)\n@@ -161,7 +167,14 @@ def not_expr(s: Scanner) -> ast.expr:\n         return ret\n     ident = s.accept(TokenType.IDENT)\n     if ident:\n-        return ast.Name(ident.value, ast.Load())\n+        val = ident.value\n+        if val == \"True\":\n+            return _const(True)\n+        if val == \"False\":\n+            return _const(False)\n+        if val == \"None\":\n+            return _const(None)\n+        return ast.Name(val, ast.Load())\n     s.reject((TokenType.NOT, TokenType.LPAREN, TokenType.IDENT))\n \n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 8,
+    "agent_cost": 0.014555450000000001,
+    "agent_calls": 8,
+    "agent_input_tokens": 37377,
+    "agent_output_tokens": 5788,
+    "agent_time": 82.9903314113617,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 8
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/src/_pytest/assertion/rewrite.py b/src/_pytest/assertion/rewrite.py\nindex cec0c5501..b3452a559 100644\n--- a/src/_pytest/assertion/rewrite.py\n+++ b/src/_pytest/assertion/rewrite.py\n@@ -900,7 +900,7 @@ class AssertionRewriter(ast.NodeVisitor):\n                 variables = [\n                     ast.Name(name, ast.Store()) for name in self.format_variables\n                 ]\n-                clear_format = ast.Assign(variables, ast.NameConstant(None))\n+                clear_format = ast.Assign(variables, ast.Constant(None))\n                 self.statements.append(clear_format)\n \n         else:  # Original assertion rewriting\n@@ -925,7 +925,7 @@ class AssertionRewriter(ast.NodeVisitor):\n         # Clear temporary variables by setting them to None.\n         if self.variables:\n             variables = [ast.Name(name, ast.Store()) for name in self.variables]\n-            clear = ast.Assign(variables, ast.NameConstant(None))\n+            clear = ast.Assign(variables, ast.Constant(None))\n             self.statements.append(clear)\n         # Fix line numbers.\n         for stmt in self.statements:\ndiff --git a/src/_pytest/mark/expression.py b/src/_pytest/mark/expression.py\nindex 04c73411a..8c66f9ef1 100644\n--- a/src/_pytest/mark/expression.py\n+++ b/src/_pytest/mark/expression.py\n@@ -129,7 +129,7 @@ class Scanner:\n \n def expression(s: Scanner) -> ast.Expression:\n     if s.accept(TokenType.EOF):\n-        ret = ast.NameConstant(False)  # type: ast.expr\n+        ret = ast.Constant(False)  # type: ast.expr\n     else:\n         ret = expr(s)\n         s.accept(TokenType.EOF, reject=True)\n@@ -161,6 +161,12 @@ def not_expr(s: Scanner) -> ast.expr:\n         return ret\n     ident = s.accept(TokenType.IDENT)\n     if ident:\n+        if ident.value == \"True\":\n+            return ast.Constant(True)\n+        if ident.value == \"False\":\n+            return ast.Constant(False)\n+        if ident.value == \"None\":\n+            return ast.Constant(None)\n         return ast.Name(ident.value, ast.Load())\n     s.reject((TokenType.NOT, TokenType.LPAREN, TokenType.IDENT))\n \n",
+    "status": "ok",
+    "resolved": null,
+    "steps": 14,
+    "agent_cost": 0.02178495,
+    "agent_calls": 14,
+    "agent_input_tokens": 95015,
+    "agent_output_tokens": 8390,
+    "agent_time": 112.2288510799408,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 14
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/src/_pytest/mark/expression.py b/src/_pytest/mark/expression.py\nindex 04c73411a..365422f5e 100644\n--- a/src/_pytest/mark/expression.py\n+++ b/src/_pytest/mark/expression.py\n@@ -129,7 +129,7 @@ class Scanner:\n \n def expression(s: Scanner) -> ast.Expression:\n     if s.accept(TokenType.EOF):\n-        ret = ast.NameConstant(False)  # type: ast.expr\n+        ret = ast.Constant(False)  # type: ast.expr\n     else:\n         ret = expr(s)\n         s.accept(TokenType.EOF, reject=True)\n@@ -161,6 +161,15 @@ def not_expr(s: Scanner) -> ast.expr:\n         return ret\n     ident = s.accept(TokenType.IDENT)\n     if ident:\n+        # Avoid compiling ast.Name with the exact strings 'True','False','None'\n+        # which CPython rejects; instead call a helper that will invoke the\n+        # provided matcher at evaluation time.\n+        if ident.value in ('True', 'False', 'None'):\n+            return ast.Call(\n+                func=ast.Name(id='__pytest_match', ctx=ast.Load()),\n+                args=[ast.Constant(ident.value)],\n+                keywords=[],\n+            )\n         return ast.Name(ident.value, ast.Load())\n     s.reject((TokenType.NOT, TokenType.LPAREN, TokenType.IDENT))\n \n@@ -212,7 +221,8 @@ class Expression:\n \n         Returns whether the expression matches or not.\n         \"\"\"\n-        ret = eval(\n-            self.code, {\"__builtins__\": {}}, MatcherAdapter(matcher)\n-        )  # type: bool\n+        # Provide a helper in globals for resolving identifiers that would\n+        # otherwise conflict with Python constants during compilation.\n+        globals_dict = {\"__builtins__\": {}, \"__pytest_match\": matcher}\n+        ret = eval(self.code, globals_dict, MatcherAdapter(matcher))  # type: bool\n         return ret\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 13,
+    "agent_cost": 0.016562999999999998,
+    "agent_calls": 13,
+    "agent_input_tokens": 91460,
+    "agent_output_tokens": 5705,
+    "agent_time": 92.86052131652832,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 13
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/src/_pytest/mark/expression.py b/src/_pytest/mark/expression.py\nindex 04c73411a..bc7b65492 100644\n--- a/src/_pytest/mark/expression.py\n+++ b/src/_pytest/mark/expression.py\n@@ -16,6 +16,14 @@ The semantics are:\n - or/and/not evaluate according to the usual boolean semantics.\n \"\"\"\n import ast\n+\n+\n+def _make_const(value):\n+    # Return an AST Constant node compatible across Python versions.\n+    if hasattr(ast, 'Constant'):\n+        return ast.Constant(value=value)\n+    return ast.NameConstant(value)\n+\n import enum\n import re\n import types\n@@ -129,7 +137,7 @@ class Scanner:\n \n def expression(s: Scanner) -> ast.Expression:\n     if s.accept(TokenType.EOF):\n-        ret = ast.NameConstant(False)  # type: ast.expr\n+        ret = _make_const(False)  # type: ast.expr\n     else:\n         ret = expr(s)\n         s.accept(TokenType.EOF, reject=True)\n@@ -161,6 +169,9 @@ def not_expr(s: Scanner) -> ast.expr:\n         return ret\n     ident = s.accept(TokenType.IDENT)\n     if ident:\n+        if ident.value in ('True', 'False', 'None'):\n+            val = {'True': True, 'False': False, 'None': None}[ident.value]\n+            return _make_const(val)\n         return ast.Name(ident.value, ast.Load())\n     s.reject((TokenType.NOT, TokenType.LPAREN, TokenType.IDENT))\n \n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 9,
+    "agent_cost": 0.01902215,
+    "agent_calls": 9,
+    "agent_input_tokens": 43975,
+    "agent_output_tokens": 8003,
+    "agent_time": 88.72045302391052,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 9
+  }
+]

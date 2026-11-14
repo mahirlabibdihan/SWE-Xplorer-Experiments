@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/sympy/core/mul.py b/sympy/core/mul.py\nindex 4f01eeedb..6ac588eea 100644\n--- a/sympy/core/mul.py\n+++ b/sympy/core/mul.py\n@@ -178,6 +178,15 @@ def flatten(cls, seq):\n         rv = None\n         if len(seq) == 2:\n             a, b = seq\n+            # If the right-hand operand is a Poly and the left is not,\n+            # try to let the Poly handle the multiplication via __rmul__.\n+            if getattr(b, 'is_Poly', False) and not getattr(a, 'is_Poly', False):\n+                try:\n+                    r = b.__rmul__(a)\n+                except Exception:\n+                    r = None\n+                if r is not None and r is not NotImplemented:\n+                    return [r], [], None\n             if b.is_Rational:\n                 a, b = b, a\n             assert not a is S.One\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 11,
+    "agent_cost": 0.019027049999999997,
+    "agent_calls": 11,
+    "agent_input_tokens": 76089,
+    "agent_output_tokens": 7044,
+    "agent_time": 114.403813123703,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 11
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/sympy/polys/polytools.py b/sympy/polys/polytools.py\nindex d5ac051f6..75a25932e 100644\n--- a/sympy/polys/polytools.py\n+++ b/sympy/polys/polytools.py\n@@ -7077,3 +7077,44 @@ def _poly(expr, opt):\n     opt = options.build_options(gens, args)\n \n     return _poly(expr, opt)\n+# constructor postprocessor to turn Mul(...) with Poly args into a Poly\n+def _poly_mul_postprocessor(obj):\n+    from sympy.polys.polyerrors import PolynomialError\n+    # only handle Mul nodes\n+    if not getattr(obj, 'is_Mul', False):\n+        return obj\n+    # collect Poly arguments\n+    polys = [a for a in obj.args if getattr(a, 'is_Poly', False)]\n+    if not polys:\n+        return obj\n+    gens = polys[0].gens\n+    try:\n+        p_obj = None\n+        for a in obj.args:\n+            if getattr(a, 'is_Poly', False):\n+                # ensure same generators/order\n+                if a.gens != gens:\n+                    if set(a.gens) == set(gens):\n+                        a = a.reorder(*gens)\n+                    else:\n+                        a = Poly(a.as_expr(), *gens)\n+                a_poly = a\n+            else:\n+                # coerce other args into polynomial with same gens\n+                a_poly = Poly(a, *gens)\n+            if p_obj is None:\n+                p_obj = a_poly\n+            else:\n+                p_obj = p_obj.mul(a_poly)\n+        return p_obj\n+    except (PolynomialError, TypeError, ValueError):\n+        return obj\n+\n+# register the postprocessor for Mul on Poly class (idempotent)\n+from sympy.core.basic import Basic\n+_mapping = Basic._constructor_postprocessor_mapping.get(Poly, {})\n+lst = _mapping.get('Mul', [])\n+if _poly_mul_postprocessor not in lst:\n+    lst.append(_poly_mul_postprocessor)\n+_mapping['Mul'] = lst\n+Basic._constructor_postprocessor_mapping[Poly] = _mapping\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 21,
+    "agent_cost": 0.051382,
+    "agent_calls": 21,
+    "agent_input_tokens": 322720,
+    "agent_output_tokens": 16239,
+    "agent_time": 214.67540454864502,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 21
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/sympy/polys/polytools.py b/sympy/polys/polytools.py\nindex d5ac051f6..66fe8329b 100644\n--- a/sympy/polys/polytools.py\n+++ b/sympy/polys/polytools.py\n@@ -106,6 +106,7 @@ class Poly(Expr):\n \n     is_commutative = True\n     is_Poly = True\n+    _op_priority = 11.0\n \n     def __new__(cls, rep, *gens, **args):\n         \"\"\"Create a new polynomial instance out of something useful. \"\"\"\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 11,
+    "agent_cost": 0.01504695,
+    "agent_calls": 11,
+    "agent_input_tokens": 106543,
+    "agent_output_tokens": 4372,
+    "agent_time": 67.94730639457703,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 11
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/sympy/polys/polytools.py b/sympy/polys/polytools.py\nindex d5ac051f6..19f1865ff 100644\n--- a/sympy/polys/polytools.py\n+++ b/sympy/polys/polytools.py\n@@ -106,6 +106,7 @@ class Poly(Expr):\n \n     is_commutative = True\n     is_Poly = True\n+    _op_priority = 15.0\n \n     def __new__(cls, rep, *gens, **args):\n         \"\"\"Create a new polynomial instance out of something useful. \"\"\"\n@@ -4056,6 +4057,20 @@ def __rmul__(f, g):\n                 return g*f.as_expr()\n \n         return g.mul(f)\n+        def _eval_mul(self, other):\n+            \"\"\"Handle multiplication when Poly is on the right-hand side of Expr*Poly.\n+\n+            Attempt to coerce the other operand into a Poly with the same generators\n+            and then perform polynomial multiplication. If coercion fails, fall back\n+            to Expr multiplication with the polynomial expressed as an Expr.\n+            \"\"\"\n+            other = sympify(other)\n+            if not getattr(other, \"is_Poly\", False):\n+                try:\n+                    other = self.__class__(other, *self.gens)\n+                except PolynomialError:\n+                    return other * self.as_expr()\n+            return other.mul(self)\n \n     @_sympifyit('n', NotImplemented)\n     def __pow__(f, n):\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 26,
+    "agent_cost": 0.05091124999999999,
+    "agent_calls": 26,
+    "agent_input_tokens": 418605,
+    "agent_output_tokens": 16546,
+    "agent_time": 267.1302373409271,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 26
+  }
+]

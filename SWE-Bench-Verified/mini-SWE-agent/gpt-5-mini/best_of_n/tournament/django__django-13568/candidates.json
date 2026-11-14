@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/contrib/auth/checks.py b/django/contrib/auth/checks.py\nindex 65fc266f7e..9e94ff1801 100644\n--- a/django/contrib/auth/checks.py\n+++ b/django/contrib/auth/checks.py\n@@ -4,6 +4,7 @@ from types import MethodType\n from django.apps import apps\n from django.conf import settings\n from django.core import checks\n+from django.db.models import UniqueConstraint\n \n from .management import _get_builtin_permissions\n \n@@ -52,7 +53,21 @@ def check_user_model(app_configs=None, **kwargs):\n         )\n \n     # Check that the username field is unique\n-    if not cls._meta.get_field(cls.USERNAME_FIELD).unique:\n+    field = cls._meta.get_field(cls.USERNAME_FIELD)\n+    field_unique = field.unique\n+    # Also consider UniqueConstraint in Meta.constraints as providing uniqueness\n+    if not field_unique:\n+        for constraint in getattr(cls._meta, 'constraints', []):\n+            if isinstance(constraint, UniqueConstraint):\n+                # constraint.fields may be a list/tuple of field names\n+                try:\n+                    constraint_fields = tuple(constraint.fields)\n+                except Exception:\n+                    constraint_fields = tuple()\n+                if cls.USERNAME_FIELD in constraint_fields:\n+                    field_unique = True\n+                    break\n+    if not field_unique:\n         if (settings.AUTHENTICATION_BACKENDS ==\n                 ['django.contrib.auth.backends.ModelBackend']):\n             errors.append(\n@@ -75,7 +90,6 @@ def check_user_model(app_configs=None, **kwargs):\n                     id='auth.W004',\n                 )\n             )\n-\n     if isinstance(cls().is_anonymous, MethodType):\n         errors.append(\n             checks.Critical(\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 7,
+    "agent_cost": 0.007988849999999999,
+    "agent_calls": 7,
+    "agent_input_tokens": 28701,
+    "agent_output_tokens": 2682,
+    "agent_time": 52.018813371658325,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 7
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/contrib/auth/checks.py b/django/contrib/auth/checks.py\nindex 65fc266f7e..83ca78588a 100644\n--- a/django/contrib/auth/checks.py\n+++ b/django/contrib/auth/checks.py\n@@ -4,6 +4,7 @@ from types import MethodType\n from django.apps import apps\n from django.conf import settings\n from django.core import checks\n+from django.db.models import UniqueConstraint\n \n from .management import _get_builtin_permissions\n \n@@ -52,7 +53,23 @@ def check_user_model(app_configs=None, **kwargs):\n         )\n \n     # Check that the username field is unique\n-    if not cls._meta.get_field(cls.USERNAME_FIELD).unique:\n+    field = cls._meta.get_field(cls.USERNAME_FIELD)\n+    field_unique = field.unique\n+    if not field_unique:\n+        # Consider single-field, unconditional UniqueConstraint on USERNAME_FIELD\n+        for constraint in getattr(cls._meta, 'constraints', ()):\n+            if isinstance(constraint, UniqueConstraint):\n+                # UniqueConstraint.fields can be a list/tuple; only a single-field\n+                # unconditional unique constraint guarantees uniqueness of the field.\n+                try:\n+                    fields = list(constraint.fields)\n+                except Exception:\n+                    # If fields isn't iterable for some reason, skip.\n+                    continue\n+                if getattr(constraint, 'condition', None) is None and len(fields) == 1 and fields[0] == cls.USERNAME_FIELD:\n+                    field_unique = True\n+                    break\n+    if not field_unique:\n         if (settings.AUTHENTICATION_BACKENDS ==\n                 ['django.contrib.auth.backends.ModelBackend']):\n             errors.append(\n@@ -75,7 +92,6 @@ def check_user_model(app_configs=None, **kwargs):\n                     id='auth.W004',\n                 )\n             )\n-\n     if isinstance(cls().is_anonymous, MethodType):\n         errors.append(\n             checks.Critical(\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 14,
+    "agent_cost": 0.02972198,
+    "agent_calls": 14,
+    "agent_input_tokens": 143070,
+    "agent_output_tokens": 8815,
+    "agent_time": 136.63825178146362,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 14
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/contrib/auth/checks.py b/django/contrib/auth/checks.py\nindex 65fc266f7e..bb0cbc9a33 100644\n--- a/django/contrib/auth/checks.py\n+++ b/django/contrib/auth/checks.py\n@@ -4,6 +4,7 @@ from types import MethodType\n from django.apps import apps\n from django.conf import settings\n from django.core import checks\n+from django.db.models import UniqueConstraint\n \n from .management import _get_builtin_permissions\n \n@@ -52,30 +53,39 @@ def check_user_model(app_configs=None, **kwargs):\n         )\n \n     # Check that the username field is unique\n-    if not cls._meta.get_field(cls.USERNAME_FIELD).unique:\n-        if (settings.AUTHENTICATION_BACKENDS ==\n-                ['django.contrib.auth.backends.ModelBackend']):\n-            errors.append(\n-                checks.Error(\n-                    \"'%s.%s' must be unique because it is named as the 'USERNAME_FIELD'.\" % (\n-                        cls._meta.object_name, cls.USERNAME_FIELD\n-                    ),\n-                    obj=cls,\n-                    id='auth.E003',\n+    username_field = cls._meta.get_field(cls.USERNAME_FIELD)\n+    if not username_field.unique:\n+        # A single-field UniqueConstraint on the USERNAME_FIELD (without a condition)\n+        # provides the required uniqueness, so skip the error in that case.\n+        has_unique_constraint = any(\n+            isinstance(constraint, UniqueConstraint)\n+            and list(getattr(constraint, 'fields', [])) == [cls.USERNAME_FIELD]\n+            and getattr(constraint, 'condition', None) is None\n+            for constraint in cls._meta.constraints\n+        )\n+        if not has_unique_constraint:\n+            if (settings.AUTHENTICATION_BACKENDS ==\n+                    ['django.contrib.auth.backends.ModelBackend']):\n+                errors.append(\n+                    checks.Error(\n+                        \"'%s.%s' must be unique because it is named as the 'USERNAME_FIELD'.\" % (\n+                            cls._meta.object_name, cls.USERNAME_FIELD\n+                        ),\n+                        obj=cls,\n+                        id='auth.E003',\n+                    )\n                 )\n-            )\n-        else:\n-            errors.append(\n-                checks.Warning(\n-                    \"'%s.%s' is named as the 'USERNAME_FIELD', but it is not unique.\" % (\n-                        cls._meta.object_name, cls.USERNAME_FIELD\n-                    ),\n-                    hint='Ensure that your authentication backend(s) can handle non-unique usernames.',\n-                    obj=cls,\n-                    id='auth.W004',\n+            else:\n+                errors.append(\n+                    checks.Warning(\n+                        \"'%s.%s' is named as the 'USERNAME_FIELD', but it is not unique.\" % (\n+                            cls._meta.object_name, cls.USERNAME_FIELD\n+                        ),\n+                        hint='Ensure that your authentication backend(s) can handle non-unique usernames.',\n+                        obj=cls,\n+                        id='auth.W004',\n+                    )\n                 )\n-            )\n-\n     if isinstance(cls().is_anonymous, MethodType):\n         errors.append(\n             checks.Critical(\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 14,
+    "agent_cost": 0.024250050000000002,
+    "agent_calls": 14,
+    "agent_input_tokens": 118517,
+    "agent_output_tokens": 8096,
+    "agent_time": 115.09321451187134,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 14
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/django/contrib/auth/checks.py b/django/contrib/auth/checks.py\nindex 65fc266f7e..f4ef010a1e 100644\n--- a/django/contrib/auth/checks.py\n+++ b/django/contrib/auth/checks.py\n@@ -4,6 +4,7 @@ from types import MethodType\n from django.apps import apps\n from django.conf import settings\n from django.core import checks\n+from django.db.models import UniqueConstraint\n \n from .management import _get_builtin_permissions\n \n@@ -52,7 +53,16 @@ def check_user_model(app_configs=None, **kwargs):\n         )\n \n     # Check that the username field is unique\n-    if not cls._meta.get_field(cls.USERNAME_FIELD).unique:\n+    field = cls._meta.get_field(cls.USERNAME_FIELD)\n+    is_username_field_unique = field.unique\n+    # Also consider UniqueConstraint in Meta.constraints as providing uniqueness.\n+    for constraint in getattr(cls._meta, 'constraints', ()):\n+        if isinstance(constraint, UniqueConstraint):\n+            fields = getattr(constraint, 'fields', None)\n+            if fields and cls.USERNAME_FIELD in fields:\n+                is_username_field_unique = True\n+                break\n+    if not is_username_field_unique:\n         if (settings.AUTHENTICATION_BACKENDS ==\n                 ['django.contrib.auth.backends.ModelBackend']):\n             errors.append(\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 13,
+    "agent_cost": 0.019880649999999996,
+    "agent_calls": 13,
+    "agent_input_tokens": 135801,
+    "agent_output_tokens": 6458,
+    "agent_time": 100.75636601448059,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 13
+  }
+]

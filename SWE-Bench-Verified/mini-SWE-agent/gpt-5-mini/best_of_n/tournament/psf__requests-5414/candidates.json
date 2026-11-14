@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/requests/models.py b/requests/models.py\nindex e7d292d5..d7c5ee2d 100644\n--- a/requests/models.py\n+++ b/requests/models.py\n@@ -394,6 +394,14 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):\n         if not host:\n             raise InvalidURL(\"Invalid URL %r: No host supplied\" % url)\n \n+        # In general, we want to try IDNA encoding the hostname if the string contains\n+        # non-ASCII characters. This allows users to automatically get the correct IDNA\n+        # behaviour. For strings containing only ASCII characters, we need to also verify\n+        # it doesn't start with a wildcard (*), before allowing the unencoded hostname.\n+        # Validate hostname labels: no empty labels or leading/trailing dots.\n+        if host.startswith(u'.') or host.endswith(u'.') or '..' in host:\n+            raise InvalidURL('URL has an invalid label.')\n+\n         # In general, we want to try IDNA encoding the hostname if the string contains\n         # non-ASCII characters. This allows users to automatically get the correct IDNA\n         # behaviour. For strings containing only ASCII characters, we need to also verify\n@@ -403,9 +411,9 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):\n                 host = self._get_idna_encoded_host(host)\n             except UnicodeError:\n                 raise InvalidURL('URL has an invalid label.')\n-        elif host.startswith(u'*'):\n-            raise InvalidURL('URL has an invalid label.')\n-\n+        else:\n+            if host.startswith(u'*'):\n+                raise InvalidURL('URL has an invalid label.')\n         # Carefully reconstruct the network location\n         netloc = auth or ''\n         if netloc:\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 10,
+    "agent_cost": 0.013836200000000003,
+    "agent_calls": 10,
+    "agent_input_tokens": 60916,
+    "agent_output_tokens": 5006,
+    "agent_time": 79.85127973556519,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 10
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/requests/adapters.py b/requests/adapters.py\nindex fe22ff45..cbb88030 100644\n--- a/requests/adapters.py\n+++ b/requests/adapters.py\n@@ -27,7 +27,7 @@ from urllib3.exceptions import ProtocolError\n from urllib3.exceptions import ReadTimeoutError\n from urllib3.exceptions import SSLError as _SSLError\n from urllib3.exceptions import ResponseError\n-from urllib3.exceptions import LocationValueError\n+from urllib3.exceptions import LocationValueError, LocationParseError\n \n from .models import Response\n from .compat import urlparse, basestring\n@@ -497,6 +497,10 @@ class HTTPAdapter(BaseAdapter):\n                     low_conn.close()\n                     raise\n \n+        except LocationParseError as e:\n+            raise InvalidURL('URL has an invalid label.', request=request)\n+\n+\n         except (ProtocolError, socket.error) as err:\n             raise ConnectionError(err, request=request)\n \ndiff --git a/requests/models.py b/requests/models.py\nindex e7d292d5..fe27ed5b 100644\n--- a/requests/models.py\n+++ b/requests/models.py\n@@ -353,8 +353,8 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):\n \n         try:\n             host = idna.encode(host, uts46=True).decode('utf-8')\n-        except idna.IDNAError:\n-            raise UnicodeError\n+        except (idna.IDNAError, UnicodeError):\n+            raise InvalidURL('URL has an invalid label.')\n         return host\n \n     def prepare_url(self, url, params):\n",
+    "status": "ok",
+    "resolved": true,
+    "steps": 15,
+    "agent_cost": 0.0323858,
+    "agent_calls": 15,
+    "agent_input_tokens": 164764,
+    "agent_output_tokens": 10055,
+    "agent_time": 143.96811699867249,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 15
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/requests/models.py b/requests/models.py\nindex e7d292d5..17aff6ee 100644\n--- a/requests/models.py\n+++ b/requests/models.py\n@@ -354,7 +354,9 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):\n         try:\n             host = idna.encode(host, uts46=True).decode('utf-8')\n         except idna.IDNAError:\n-            raise UnicodeError\n+            # Raise InvalidURL so callers receive a requests exception\n+            # instead of a raw UnicodeError from the idna library.\n+            raise InvalidURL('URL has an invalid label.')\n         return host\n \n     def prepare_url(self, url, params):\n@@ -398,6 +400,11 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):\n         # non-ASCII characters. This allows users to automatically get the correct IDNA\n         # behaviour. For strings containing only ASCII characters, we need to also verify\n         # it doesn't start with a wildcard (*), before allowing the unencoded hostname.\n+        # Reject hosts with empty labels such as \".example.com\" or those\n+        # containing consecutive dots which would lead to empty labels.\n+        if host.startswith('.') or '..' in host:\n+            raise InvalidURL('URL has an invalid label.')\n+\n         if not unicode_is_ascii(host):\n             try:\n                 host = self._get_idna_encoded_host(host)\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 8,
+    "agent_cost": 0.012669650000000001,
+    "agent_calls": 8,
+    "agent_input_tokens": 44533,
+    "agent_output_tokens": 4685,
+    "agent_time": 67.01496911048889,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 8
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/requests/models.py b/requests/models.py\nindex e7d292d5..d7c18b9c 100644\n--- a/requests/models.py\n+++ b/requests/models.py\n@@ -393,6 +393,10 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):\n \n         if not host:\n             raise InvalidURL(\"Invalid URL %r: No host supplied\" % url)\n+        # Host label validation: empty labels (e.g. leading/trailing dot or consecutive dots)\n+        # are invalid and should raise InvalidURL instead of leaking UnicodeError.\n+        if host.startswith('.') or host.endswith('.') or '..' in host:\n+            raise InvalidURL('URL has an invalid label.')\n \n         # In general, we want to try IDNA encoding the hostname if the string contains\n         # non-ASCII characters. This allows users to automatically get the correct IDNA\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 12,
+    "agent_cost": 0.0170285,
+    "agent_calls": 12,
+    "agent_input_tokens": 81034,
+    "agent_output_tokens": 6305,
+    "agent_time": 82.0635986328125,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 12
+  }
+]

@@ -1,0 +1,62 @@
+[
+  {
+    "run": "bon_r1",
+    "patch": "diff --git a/django/core/serializers/python.py b/django/core/serializers/python.py\nindex 36048601af..936729d6cb 100644\n--- a/django/core/serializers/python.py\n+++ b/django/core/serializers/python.py\n@@ -76,10 +76,15 @@ class Serializer(base.Serializer):\n             else:\n \n                 def m2m_value(value):\n-                    return self._value_from_field(value, value._meta.pk)\n+                    # value may be a model instance (from prefetched cache) or a pk (from values_list)\n+                    if hasattr(value, \"_meta\"):\n+                        return self._value_from_field(value, value._meta.pk)\n+                    return value\n \n                 def queryset_iterator(obj, field):\n-                    return getattr(obj, field.name).only(\"pk\").iterator()\n+                    # Avoid using only() which cannot be combined with select_related from custom managers.\n+                    # Use values_list to fetch only the primary keys.\n+                    return getattr(obj, field.name).values_list(\"pk\", flat=True).iterator()\n \n             m2m_iter = getattr(obj, \"_prefetched_objects_cache\", {}).get(\n                 field.name,\ndiff --git a/test_serialize.py b/test_serialize.py\nnew file mode 100644\nindex 0000000000..5bd2f11773\n--- /dev/null\n+++ b/test_serialize.py\n@@ -0,0 +1,65 @@\n+import sys\n+from django.conf import settings\n+\n+settings.configure(\n+    DEBUG=True,\n+    SECRET_KEY='test',\n+    DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}},\n+    INSTALLED_APPS=('django.contrib.contenttypes',),\n+    USE_TZ=False,\n+)\n+\n+import django\n+django.setup()\n+\n+from django.db import models, connection\n+from django.core import serializers\n+\n+class TestTagManager(models.Manager):\n+    def get_queryset(self):\n+        qs = super().get_queryset()\n+        return qs.select_related(\"master\")\n+\n+class TestTagMaster(models.Model):\n+    name = models.CharField(max_length=120)\n+    class Meta:\n+        app_label = \"pr_app_fix\"\n+\n+class TestTag(models.Model):\n+    objects = TestTagManager()\n+    name = models.CharField(max_length=120)\n+    master = models.ForeignKey(TestTagMaster, on_delete=models.SET_NULL, null=True)\n+    class Meta:\n+        app_label = \"pr_app_fix\"\n+\n+class Test(models.Model):\n+    name = models.CharField(max_length=120)\n+    tags = models.ManyToManyField(TestTag, blank=True)\n+    class Meta:\n+        app_label = \"pr_app_fix\"\n+\n+from django.apps import apps\n+for model in (TestTagMaster, TestTag, Test):\n+    try:\n+        apps.register_model(\"pr_app_fix\", model)\n+    except Exception:\n+        pass\n+\n+with connection.schema_editor() as se:\n+    for model in (TestTagMaster, TestTag, Test, Test.tags.through):\n+        try:\n+            se.create_model(model)\n+        except Exception:\n+            # Ignore errors if tables already exist in this environment\n+            pass\n+\n+tag_master = TestTagMaster.objects.create(name=\"master\")\n+tag = TestTag.objects.create(name=\"tag\", master=tag_master)\n+test = Test.objects.create(name=\"test\")\n+test.tags.add(tag)\n+test.save()\n+\n+print(\"Serializing...\")\n+out = serializers.serialize(\"json\", [test])\n+print(\"Serialization succeeded. Output:\")\n+print(out)\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 13,
+    "agent_cost": 0.0286233,
+    "agent_calls": 13,
+    "agent_input_tokens": 142186,
+    "agent_output_tokens": 10636,
+    "agent_time": 166.14414286613464,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 13
+  },
+  {
+    "run": "bon_r2",
+    "patch": "diff --git a/django/core/serializers/python.py b/django/core/serializers/python.py\nindex 36048601af..6775d2ccc4 100644\n--- a/django/core/serializers/python.py\n+++ b/django/core/serializers/python.py\n@@ -72,14 +72,17 @@ class Serializer(base.Serializer):\n \n                 def queryset_iterator(obj, field):\n                     return getattr(obj, field.name).iterator()\n-\n             else:\n \n                 def m2m_value(value):\n-                    return self._value_from_field(value, value._meta.pk)\n+                    # value may be a model instance (from prefetched cache) or a PK\n+                    if isinstance(value, models.Model):\n+                        return self._value_from_field(value, value._meta.pk)\n+                    return value\n \n                 def queryset_iterator(obj, field):\n-                    return getattr(obj, field.name).only(\"pk\").iterator()\n+                    # Avoid using only() which can conflict with select_related in custom managers.\n+                    return getattr(obj, field.name).values_list(\"pk\", flat=True).iterator()\n \n             m2m_iter = getattr(obj, \"_prefetched_objects_cache\", {}).get(\n                 field.name,\ndiff --git a/test_db.sqlite3 b/test_db.sqlite3\nnew file mode 100644\nindex 0000000000..e69de29bb2\ndiff --git a/testapp/__init__.py b/testapp/__init__.py\nnew file mode 100644\nindex 0000000000..3af93b9289\n--- /dev/null\n+++ b/testapp/__init__.py\n@@ -0,0 +1 @@\n+# testapp package\ndiff --git a/testapp/models.py b/testapp/models.py\nnew file mode 100644\nindex 0000000000..2a58cafff3\n--- /dev/null\n+++ b/testapp/models.py\n@@ -0,0 +1,19 @@\n+from django.db import models\n+\n+class TestTagManager(models.Manager):\n+    def get_queryset(self):\n+        qs = super().get_queryset()\n+        qs = qs.select_related(\"master\")\n+        return qs\n+\n+class TestTagMaster(models.Model):\n+    name = models.CharField(max_length=120)\n+\n+class TestTag(models.Model):\n+    objects = TestTagManager()\n+    name = models.CharField(max_length=120)\n+    master = models.ForeignKey(TestTagMaster, on_delete=models.SET_NULL, null=True)\n+\n+class Test(models.Model):\n+    name = models.CharField(max_length=120)\n+    tags = models.ManyToManyField(TestTag, blank=True)\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 12,
+    "agent_cost": 0.021697650000000002,
+    "agent_calls": 12,
+    "agent_input_tokens": 76182,
+    "agent_output_tokens": 9682,
+    "agent_time": 142.72594499588013,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 12
+  },
+  {
+    "run": "bon_r3",
+    "patch": "diff --git a/django/core/serializers/python.py b/django/core/serializers/python.py\nindex 36048601af..f1cd325887 100644\n--- a/django/core/serializers/python.py\n+++ b/django/core/serializers/python.py\n@@ -72,14 +72,18 @@ class Serializer(base.Serializer):\n \n                 def queryset_iterator(obj, field):\n                     return getattr(obj, field.name).iterator()\n-\n             else:\n \n                 def m2m_value(value):\n-                    return self._value_from_field(value, value._meta.pk)\n+                    # value may be a model instance (from prefetched cache) or a PK\n+                    if hasattr(value, \"_meta\"):\n+                        return self._value_from_field(value, value._meta.pk)\n+                    return value\n \n                 def queryset_iterator(obj, field):\n-                    return getattr(obj, field.name).only(\"pk\").iterator()\n+                    # Use values_list to avoid combining only() with select_related() on the\n+                    # default manager. values_list(\"pk\", flat=True) yields PKs directly.\n+                    return getattr(obj, field.name).values_list(\"pk\", flat=True).iterator()\n \n             m2m_iter = getattr(obj, \"_prefetched_objects_cache\", {}).get(\n                 field.name,\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 7,
+    "agent_cost": 0.00836535,
+    "agent_calls": 7,
+    "agent_input_tokens": 34175,
+    "agent_output_tokens": 2978,
+    "agent_time": 48.36773180961609,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 7
+  },
+  {
+    "run": "bon_r4",
+    "patch": "diff --git a/test_app/__init__.py b/test_app/__init__.py\nnew file mode 100644\nindex 0000000000..e69de29bb2\n",
+    "status": "ok",
+    "resolved": false,
+    "steps": 17,
+    "agent_cost": 0.029223600000000002,
+    "agent_calls": 17,
+    "agent_input_tokens": 188016,
+    "agent_output_tokens": 10089,
+    "agent_time": 133.4787483215332,
+    "exit_status": "Submitted",
+    "dup_of": null,
+    "n_traj_steps": 17
+  }
+]
